@@ -1,0 +1,449 @@
+"""
+Servidor TCP para recibir bloques de audio desde el ESP32.
+"""
+
+import logging
+import socket
+import struct
+import threading
+
+from config.settings import (
+    SERVER_HOST,
+    SERVER_PORT,
+    HEADER_SIZE,
+    BLOCK_SAMPLES,
+    SAMPLE_SIZE_BYTES,
+    TCP_RECV_SIZE,
+)
+
+from protocol.packet import parse_packet
+
+from buffer.ring_buffer import RingBuffer
+
+
+logger = logging.getLogger(__name__)
+
+
+class TCPReceiver:
+    """
+    Servidor TCP encargado de recibir y reconstruir
+    los paquetes enviados por el ESP32.
+    """
+
+    def __init__(
+        self,
+        ring_buffer: RingBuffer,
+        host: str = SERVER_HOST,
+        port: int = SERVER_PORT,
+    ):
+
+        self.host = host
+        self.port = port
+
+        self.ring_buffer = ring_buffer
+
+        self.server_socket = None
+        self.client_socket = None
+
+        self.running = False
+
+        self.thread = None
+
+        self.last_sequence = None
+
+        self.received_packets = 0
+        self.lost_packets = 0
+        self.invalid_packets = 0
+        self.total_samples = 0
+
+    # ========================================================
+    # TCP
+    # ========================================================
+
+    def recv_exact(
+        self,
+        sock: socket.socket,
+        num_bytes: int,
+    ) -> bytes:
+        """
+        Recibe exactamente num_bytes.
+
+        TCP es un flujo de bytes; recv() puede devolver
+        menos datos de los solicitados.
+        """
+
+        data = bytearray()
+
+        while len(data) < num_bytes:
+
+            chunk = sock.recv(
+                min(
+                    TCP_RECV_SIZE,
+                    num_bytes - len(data),
+                )
+            )
+
+            if not chunk:
+                raise ConnectionError(
+                    "El cliente cerró la conexión."
+                )
+
+            data.extend(chunk)
+
+        return bytes(data)
+
+    # ========================================================
+    # SECUENCIA
+    # ========================================================
+
+    def check_sequence(self, sequence: int):
+        """
+        Detecta pérdidas de bloques utilizando el número
+        de secuencia enviado por el ESP32.
+        """
+
+        if self.last_sequence is None:
+
+            self.last_sequence = sequence
+            return
+
+        expected = (
+            self.last_sequence + 1
+        ) & 0xFFFFFFFF
+
+        if sequence != expected:
+
+            # Diferencia modular para manejar rollover uint32.
+            lost = (
+                sequence - expected
+            ) & 0xFFFFFFFF
+
+            self.lost_packets += lost
+
+            logger.warning(
+                "Pérdida de paquetes: "
+                "esperado=%d recibido=%d "
+                "perdidos=%d",
+                expected,
+                sequence,
+                lost,
+            )
+
+        self.last_sequence = sequence
+
+    # ========================================================
+    # PROCESAMIENTO DE PAQUETE
+    # ========================================================
+
+    def process_packet(
+        self,
+        header: bytes,
+        payload: bytes,
+    ):
+        """
+        Procesa un paquete completo.
+        """
+
+        try:
+
+            packet = parse_packet(
+                header,
+                payload,
+            )
+
+            self.check_sequence(
+                packet.sequence
+            )
+
+            self.ring_buffer.write(
+                packet.samples
+            )
+
+            self.received_packets += 1
+
+            self.total_samples += (
+                packet.num_samples
+            )
+
+            logger.debug(
+                "Paquete recibido: "
+                "seq=%d muestras=%d Fs=%d",
+                packet.sequence,
+                packet.num_samples,
+                packet.sample_rate,
+            )
+
+        except ValueError as exc:
+
+            self.invalid_packets += 1
+
+            logger.error(
+                "Paquete inválido: %s",
+                exc,
+            )
+
+    # ========================================================
+    # LOOP DE RECEPCIÓN
+    # ========================================================
+
+    def receive_loop(
+        self,
+        client_socket: socket.socket,
+    ):
+        """
+        Loop principal de recepción.
+        """
+
+        logger.info(
+            "Cliente conectado: %s",
+            client_socket.getpeername(),
+        )
+
+        self.client_socket = client_socket
+
+        try:
+
+            while self.running:
+
+                # --------------------------------------------
+                # HEADER
+                # --------------------------------------------
+
+                header = self.recv_exact(
+                    client_socket,
+                    HEADER_SIZE,
+                )
+
+                # --------------------------------------------
+                # Extraemos num_samples para conocer
+                # el tamaño del payload.
+                # --------------------------------------------
+
+                if len(header) != HEADER_SIZE:
+                    raise ValueError(
+                        "Cabecera incompleta."
+                    )
+
+                # Formato:
+                # magic, sequence, Fs, num_samples, reserved
+                (
+                    _magic,
+                    _sequence,
+                    _sample_rate,
+                    num_samples,
+                    _reserved,
+                ) = struct.unpack(
+                    "<IIIHH",
+                    header,
+                )
+
+                if num_samples <= 0:
+
+                    raise ValueError(
+                        "Número de muestras inválido."
+                    )
+
+                payload_size = (
+                    num_samples
+                    * SAMPLE_SIZE_BYTES
+                )
+
+                # --------------------------------------------
+                # PAYLOAD
+                # --------------------------------------------
+
+                payload = self.recv_exact(
+                    client_socket,
+                    payload_size,
+                )
+
+                # --------------------------------------------
+                # PROCESAR
+                # --------------------------------------------
+
+                self.process_packet(
+                    header,
+                    payload,
+                )
+
+        except ConnectionError as exc:
+
+            logger.info(
+                "Conexión finalizada: %s",
+                exc,
+            )
+
+        except OSError as exc:
+
+            if self.running:
+                logger.error(
+                    "Error de socket: %s",
+                    exc,
+                )
+
+        except Exception as exc:
+
+            logger.exception(
+                "Error inesperado: %s",
+                exc,
+            )
+
+        finally:
+
+            try:
+                client_socket.close()
+            except OSError:
+                pass
+
+            self.client_socket = None
+
+    # ========================================================
+    # SERVIDOR
+    # ========================================================
+
+    def start(self):
+        """
+        Inicia el servidor TCP en un hilo independiente.
+        """
+
+        if self.running:
+            logger.warning(
+                "El receptor ya está ejecutándose."
+            )
+            return
+
+        self.running = True
+
+        self.server_socket = socket.socket(
+            socket.AF_INET,
+            socket.SOCK_STREAM,
+        )
+
+        self.server_socket.setsockopt(
+            socket.SOL_SOCKET,
+            socket.SO_REUSEADDR,
+            1,
+        )
+
+        self.server_socket.bind(
+            (
+                self.host,
+                self.port,
+            )
+        )
+
+        self.server_socket.listen(1)
+
+        logger.info(
+            "Servidor TCP escuchando en %s:%d",
+            self.host,
+            self.port,
+        )
+
+        self.thread = threading.Thread(
+            target=self._accept_loop,
+            name="TCPReceiver",
+            daemon=True,
+        )
+
+        self.thread.start()
+
+    def _accept_loop(self):
+        """
+        Espera conexiones del ESP32.
+        """
+
+        while self.running:
+
+            try:
+
+                client_socket, address = (
+                    self.server_socket.accept()
+                )
+
+                logger.info(
+                    "Conexión entrante desde %s:%d",
+                    address[0],
+                    address[1],
+                )
+
+                self.receive_loop(
+                    client_socket
+                )
+
+            except OSError as exc:
+
+                if self.running:
+
+                    logger.error(
+                        "Error aceptando conexión: %s",
+                        exc,
+                    )
+
+                break
+
+    # ========================================================
+    # STOP
+    # ========================================================
+
+    def stop(self):
+        """Detiene el servidor."""
+
+        self.running = False
+
+        if self.client_socket is not None:
+
+            try:
+                self.client_socket.shutdown(
+                    socket.SHUT_RDWR
+                )
+            except OSError:
+                pass
+
+            try:
+                self.client_socket.close()
+            except OSError:
+                pass
+
+        if self.server_socket is not None:
+
+            try:
+                self.server_socket.close()
+            except OSError:
+                pass
+
+        if (
+            self.thread is not None
+            and self.thread.is_alive()
+        ):
+            self.thread.join(
+                timeout=1.0
+            )
+
+        logger.info(
+            "Servidor TCP detenido."
+        )
+
+    # ========================================================
+    # ESTADÍSTICAS
+    # ========================================================
+
+    def statistics(self) -> dict:
+        """Devuelve estadísticas de recepción."""
+
+        return {
+            "received_packets":
+                self.received_packets,
+
+            "lost_packets":
+                self.lost_packets,
+
+            "invalid_packets":
+                self.invalid_packets,
+
+            "total_samples":
+                self.total_samples,
+
+            "last_sequence":
+                self.last_sequence,
+        }
