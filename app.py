@@ -1,15 +1,15 @@
-"""PDS-TR Unidad I: orquestador del lado consumidor.
+"""PDS-TR Unidad I: aplicación PC para USB-serial + logs UDP.
 
-Integra la recepción TCP, RingBuffer, calibración, métricas y
-visualización. Además instrumenta temporalmente el consumidor
-(QTimer/Qt) para diagnosticar la fluidez del flujo en tiempo real.
+Muestras: ESP32 -> USB serial -> SerialReceiver -> RingBuffer
+          -> calibración -> métricas -> visualización Qt.
+Diagnósticos: ESP32 -> Wi-Fi/UDP:5001 -> UDPLogReceiver -> logging.
 
-El diagnóstico del consumidor es independiente del diagnóstico de
-llegada de paquetes implementado en network.tcp_receiver.TCPReceiver.
+Esta aplicación no ejecuta filtrado digital ni FFT en Python.
 """
 from __future__ import annotations
 
 from collections import deque
+import logging
 import signal
 import time
 from typing import Optional
@@ -17,49 +17,48 @@ from typing import Optional
 from pyqtgraph.Qt import QtCore
 
 from config.settings import (
-    SERVER_HOST,
-    SERVER_PORT,
-    SAMPLE_RATE,
-    BLOCK_SAMPLES,
-    RING_BUFFER_SAMPLES,
+    SERIAL_PORT, SERIAL_BAUDRATE, SERIAL_TIMEOUT,
+    UDP_LOG_HOST, UDP_LOG_PORT,
+    SAMPLE_RATE, BLOCK_SAMPLES, RING_BUFFER_SAMPLES,
+    GUI_UPDATE_HZ, PLOT_WINDOW_SECONDS, CONSUMER_READ_BLOCKS,
+    CONSUMER_STALL_THRESHOLD_MS, CONSUMER_TIMING_WINDOW_SIZE,
+    LOG_LEVEL,
 )
 from buffer.ring_buffer import RingBuffer
-from network.tcp_receiver import TCPReceiver
+from network.serial_receiver import SerialReceiver
+from network.udp_log_receiver import UDPLogReceiver
 from signal_processing.calibration import ADCCalibrator
 from signal_processing.metrics import SignalMetricsCalculator
 from visualisation.realtime_plot import RealtimePlot
 
-
-CONSUMER_READ_SAMPLES = BLOCK_SAMPLES * 8
-GUI_UPDATE_HZ = 30
-PLOT_WINDOW_SECONDS = 0.5
-
-# Intervalo real configurado en QTimer. Se conserva como referencia
-# para comparar el periodo solicitado con el periodo observado.
-CONSUMER_TIMER_INTERVAL_MS = max(
-    1,
-    round(1000 / GUI_UPDATE_HZ),
+logging.basicConfig(
+    level=getattr(logging, LOG_LEVEL.upper(), logging.INFO),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+logger = logging.getLogger("pds_tr.app")
 
-# Umbral de diagnóstico. No representa pérdida de muestras;
-# únicamente identifica una pausa larga del callback de Qt.
-CONSUMER_STALL_THRESHOLD_MS = 60.0
-
-# Ventana acotada para no acumular indefinidamente estadísticas
-# durante ejecuciones prolongadas.
-CONSUMER_TIMING_WINDOW_SIZE = 256
+CONSUMER_READ_SAMPLES = BLOCK_SAMPLES * CONSUMER_READ_BLOCKS
+CONSUMER_TIMER_INTERVAL_MS = max(1, round(1000 / GUI_UPDATE_HZ))
 
 
 class PDSApplication:
-    """Integra recepción TCP, buffer, calibración, métricas y gráfica."""
+    """Integra recepción serial y UDP, RingBuffer, métricas y GUI."""
 
     def __init__(self) -> None:
         self.ring_buffer = RingBuffer(RING_BUFFER_SAMPLES)
-        self.receiver = TCPReceiver(
+        self.receiver = SerialReceiver(
             ring_buffer=self.ring_buffer,
-            host=SERVER_HOST,
-            port=SERVER_PORT,
+            port=SERIAL_PORT,
+            baudrate=SERIAL_BAUDRATE,
+            timeout=SERIAL_TIMEOUT,
+            expected_sample_rate=SAMPLE_RATE,
+            expected_num_samples=BLOCK_SAMPLES,
         )
+        self.udp_logs = UDPLogReceiver(
+            host=UDP_LOG_HOST,
+            port=UDP_LOG_PORT,
+        )
+
         self.calibrator = ADCCalibrator()
         self.metrics = SignalMetricsCalculator()
         self.plot = RealtimePlot(
@@ -67,18 +66,13 @@ class PDSApplication:
             window_seconds=PLOT_WINDOW_SECONDS,
             update_hz=GUI_UPDATE_HZ,
         )
-
         self.qt_app = self.plot.app
+
         self.consumer_timer: Optional[QtCore.QTimer] = None
         self.stats_timer: Optional[QtCore.QTimer] = None
-
-        # Contadores de procesamiento de señal.
         self.consumed_samples = 0
         self.consumed_blocks = 0
 
-        # --------------------------------------------------------
-        # Diagnóstico temporal del consumidor de Qt
-        # --------------------------------------------------------
         self._last_consumer_tick: Optional[float] = None
         self._consumer_intervals_ms: deque[float] = deque(
             maxlen=CONSUMER_TIMING_WINDOW_SIZE
@@ -91,48 +85,30 @@ class PDSApplication:
         )
         self._consumer_stalls_window = 0
         self._consumer_stalls_total = 0
-
         self.running = False
 
-    # ========================================================
-    # CICLO DE VIDA
-    # ========================================================
-
     def start(self) -> None:
-        """Inicia receptor TCP, GUI y temporizadores del consumidor."""
         if self.running:
             return
-
         self.running = True
 
-        print("=" * 64)
-        print(" PDS-TR — UNIDAD I — RECEPTOR Y VISUALIZACIÓN")
-        print("=" * 64)
-        print(f"Servidor TCP          : {SERVER_HOST}:{SERVER_PORT}")
-        print(f"Frecuencia efectiva   : {SAMPLE_RATE} Hz")
-        print(f"Bloque ESP32          : {BLOCK_SAMPLES} muestras")
-        print(
-            "Duración de bloque    : "
-            f"{BLOCK_SAMPLES / SAMPLE_RATE * 1000:.2f} ms"
-        )
-        print(
-            f"Lectura consumidor    : {CONSUMER_READ_SAMPLES} "
-            "muestras/ciclo"
-        )
-        print(f"Ventana gráfica       : {PLOT_WINDOW_SECONDS:.2f} s")
-        print(f"Refresco GUI          : {GUI_UPDATE_HZ} Hz")
-        print(
-            "Periodo QTimer        : "
-            f"{CONSUMER_TIMER_INTERVAL_MS} ms"
-        )
-        print(f"Ring Buffer           : {RING_BUFFER_SAMPLES} muestras")
-        print(
-            "Umbral pausa consumidor: "
-            f"> {CONSUMER_STALL_THRESHOLD_MS:.1f} ms"
-        )
-        print("=" * 64)
+        print("=" * 68)
+        print(" PDS-TR — USB SERIAL + LOGS UDP + VISUALIZACIÓN")
+        print("=" * 68)
+        print(f"Puerto serial        : {SERIAL_PORT}")
+        print(f"Baudrate             : {SERIAL_BAUDRATE} 8N1")
+        print(f"Frecuencia efectiva  : {SAMPLE_RATE} Hz")
+        print(f"Bloque ESP32         : {BLOCK_SAMPLES} muestras")
+        print(f"Duración de bloque   : {BLOCK_SAMPLES / SAMPLE_RATE * 1000:.2f} ms")
+        print(f"Logs UDP             : {UDP_LOG_HOST}:{UDP_LOG_PORT}")
+        print(f"RingBuffer           : {RING_BUFFER_SAMPLES} muestras")
+        print(f"Lectura/callback     : {CONSUMER_READ_SAMPLES} muestras máx.")
+        print(f"Refresco GUI         : {GUI_UPDATE_HZ} Hz")
+        print("=" * 68)
 
         try:
+            # Canales independientes: UDP solo logs; serial solo tramas PDS1.
+            self.udp_logs.start()
             self.receiver.start()
             self.plot.start()
 
@@ -146,296 +122,163 @@ class PDSApplication:
 
         except Exception:
             self.running = False
-            try:
-                self.receiver.stop()
-            except Exception:
-                pass
+            self._stop_receivers()
             try:
                 self.plot.stop()
             except Exception:
-                pass
+                logger.exception("Error cerrando la gráfica tras fallo de inicio")
             raise
 
-        print("Servidor TCP iniciado.")
-        print(f"Esperando ESP32 en {SERVER_HOST}:{SERVER_PORT}")
-        print("Consumidor del Ring Buffer iniciado.")
-        print("Diagnóstico temporal del consumidor iniciado.")
-        print("Visualización temporal iniciada.")
+        print("Receptor USB-serial iniciado.")
+        print("Receptor de logs UDP iniciado.")
+        print("Consumidor del RingBuffer y visualización iniciados.")
         print("Presiona Ctrl+C para detener.\n")
 
-    # ========================================================
-    # CONSUMIDOR
-    # ========================================================
-
     def consume_buffer(self) -> None:
-        """Lee el Ring Buffer y alimenta calibración, métricas y gráfica.
-
-        La medición de periodo se realiza en cada callback, incluso
-        cuando no hay muestras disponibles. Esto permite diagnosticar
-        pausas del event loop de Qt sin confundirlas con pausas del
-        flujo de audio.
-        """
         tick_start = time.perf_counter()
-
-        # --------------------------------------------------------
-        # 1. Periodicidad real del QTimer
-        # --------------------------------------------------------
         if self._last_consumer_tick is not None:
-            interval_ms = (
-                tick_start - self._last_consumer_tick
-            ) * 1000.0
+            interval_ms = (tick_start - self._last_consumer_tick) * 1000.0
             self._consumer_intervals_ms.append(interval_ms)
-
             if interval_ms > CONSUMER_STALL_THRESHOLD_MS:
                 self._consumer_stalls_window += 1
                 self._consumer_stalls_total += 1
-
         self._last_consumer_tick = tick_start
 
-        # --------------------------------------------------------
-        # 2. Lectura del RingBuffer
-        # --------------------------------------------------------
         available = self.ring_buffer.available()
         if available <= 0:
-            elapsed_ms = (
-                time.perf_counter() - tick_start
-            ) * 1000.0
-            self._consumer_processing_ms.append(elapsed_ms)
+            self._consumer_processing_ms.append(
+                (time.perf_counter() - tick_start) * 1000.0
+            )
             self._consumer_samples_per_call.append(0)
             return
 
-        samples_adc = self.ring_buffer.read(
-            min(available, CONSUMER_READ_SAMPLES)
-        )
-
+        samples_adc = self.ring_buffer.read(min(available, CONSUMER_READ_SAMPLES))
         if samples_adc is None or len(samples_adc) == 0:
-            elapsed_ms = (
-                time.perf_counter() - tick_start
-            ) * 1000.0
-            self._consumer_processing_ms.append(elapsed_ms)
+            self._consumer_processing_ms.append(
+                (time.perf_counter() - tick_start) * 1000.0
+            )
             self._consumer_samples_per_call.append(0)
             return
 
         self._consumer_samples_per_call.append(len(samples_adc))
-
-        # --------------------------------------------------------
-        # 3. Procesamiento de Unidad I
-        # --------------------------------------------------------
         samples_v = self.calibrator.to_voltage(samples_adc)
         metrics = self.metrics.calculate(samples_v)
-
         self.plot.append_samples(samples_v)
         self.plot.set_metrics(
-            vdc=metrics.vdc,
-            vmin=metrics.vmin,
-            vmax=metrics.vmax,
-            vpp=metrics.vpp,
+            vdc=metrics.vdc, vmin=metrics.vmin,
+            vmax=metrics.vmax, vpp=metrics.vpp,
         )
-
         self.consumed_samples += len(samples_adc)
         self.consumed_blocks += 1
-
-        # Tiempo empleado por el callback completo: lectura +
-        # calibración + métricas + actualización de la visualización.
-        elapsed_ms = (
-            time.perf_counter() - tick_start
-        ) * 1000.0
-        self._consumer_processing_ms.append(elapsed_ms)
-
-    # ========================================================
-    # ESTADÍSTICAS
-    # ========================================================
+        self._consumer_processing_ms.append(
+            (time.perf_counter() - tick_start) * 1000.0
+        )
 
     @staticmethod
     def _summary(values) -> dict:
-        """Calcula estadísticas básicas sobre una secuencia acotada."""
         if not values:
             return {
-                "count": 0,
-                "mean_ms": None,
-                "std_ms": None,
-                "min_ms": None,
-                "max_ms": None,
-                "p95_ms": None,
-                "p99_ms": None,
+                "count": 0, "mean_ms": None, "std_ms": None,
+                "min_ms": None, "max_ms": None, "p95_ms": None, "p99_ms": None,
             }
-
         ordered = sorted(values)
         n = len(ordered)
         mean = sum(ordered) / n
-        variance = sum(
-            (value - mean) ** 2
-            for value in ordered
-        ) / n
+        variance = sum((v - mean) ** 2 for v in ordered) / n
 
         def percentile(p: float) -> float:
             if n == 1:
                 return ordered[0]
             position = (n - 1) * p
-            lower = int(position)
-            upper = min(lower + 1, n - 1)
-            fraction = position - lower
-            return (
-                ordered[lower]
-                + fraction * (ordered[upper] - ordered[lower])
-            )
+            lo = int(position)
+            hi = min(lo + 1, n - 1)
+            return ordered[lo] + (ordered[hi] - ordered[lo]) * (position - lo)
 
         return {
-            "count": n,
-            "mean_ms": mean,
-            "std_ms": variance ** 0.5,
-            "min_ms": ordered[0],
-            "max_ms": ordered[-1],
-            "p95_ms": percentile(0.95),
-            "p99_ms": percentile(0.99),
+            "count": n, "mean_ms": mean, "std_ms": variance ** 0.5,
+            "min_ms": ordered[0], "max_ms": ordered[-1],
+            "p95_ms": percentile(0.95), "p99_ms": percentile(0.99),
         }
 
     @staticmethod
     def _integer_summary(values) -> dict:
-        """Resume muestras consumidas por llamada al consumidor."""
         if not values:
-            return {
-                "count": 0,
-                "mean": None,
-                "min": None,
-                "max": None,
-            }
-
+            return {"count": 0, "mean": None, "min": None, "max": None}
         return {
-            "count": len(values),
-            "mean": sum(values) / len(values),
-            "min": min(values),
-            "max": max(values),
-        }
-
-    def _consumer_timing_statistics(self) -> dict:
-        """Obtiene estadísticas del QTimer y del callback consumidor."""
-        interval_values = tuple(self._consumer_intervals_ms)
-        processing_values = tuple(self._consumer_processing_ms)
-        samples_values = tuple(self._consumer_samples_per_call)
-
-        return {
-            "target_interval_ms": 1000.0 / GUI_UPDATE_HZ,
-            "configured_timer_ms": CONSUMER_TIMER_INTERVAL_MS,
-            "callback_interval_ms": self._summary(interval_values),
-            "callback_processing_ms": self._summary(processing_values),
-            "samples_per_call": self._integer_summary(samples_values),
-            "stall_threshold_ms": CONSUMER_STALL_THRESHOLD_MS,
-            "stalls_window": self._consumer_stalls_window,
-            "stalls_total": self._consumer_stalls_total,
-            "window_size": CONSUMER_TIMING_WINDOW_SIZE,
+            "count": len(values), "mean": sum(values) / len(values),
+            "min": min(values), "max": max(values),
         }
 
     def print_statistics(self) -> None:
-        """Imprime estadísticas TCP, buffer y diagnóstico temporal."""
-        tcp_stats = self.receiver.statistics()
+        serial_stats = self.receiver.statistics()
+        udp_stats = self.udp_logs.statistics()
         buffer_stats = self.ring_buffer.statistics()
-        consumer_stats = self._consumer_timing_statistics()
+        interval = self._summary(tuple(self._consumer_intervals_ms))
+        processing = self._summary(tuple(self._consumer_processing_ms))
+        samples = self._integer_summary(tuple(self._consumer_samples_per_call))
 
-        print("\n----------- ESTADISTICAS -----------")
-        print(f"TCP Receiver       : {tcp_stats}")
-        print(f"Ring Buffer        : {buffer_stats}")
+        print("\n--------------- ESTADÍSTICAS PDS-TR ---------------")
+        print(f"USB-serial : {serial_stats}")
+        print(f"UDP logs   : {udp_stats}")
+        print(f"RingBuffer : {buffer_stats}")
         print(f"Muestras consumidas: {self.consumed_samples}")
-        print(
-            "Lecturas consumidor: "
-            f"{self.consumed_blocks}"
-        )
-        print(f"Muestras disponibles: {self.ring_buffer.available()}")
-        print(f"Espacio libre       : {self.ring_buffer.free_space()}")
-        print("-----------------------------------")
-
-        print("---- DIAGNOSTICO CONSUMIDOR Qt ----")
-        print(
-            "Periodo objetivo    : "
-            f"{consumer_stats['target_interval_ms']:.2f} ms"
-        )
-        print(
-            "Periodo QTimer       : "
-            f"{consumer_stats['configured_timer_ms']} ms"
-        )
-
-        interval = consumer_stats["callback_interval_ms"]
+        print(f"Callbacks con muestras: {self.consumed_blocks}")
+        print(f"Disponibles / libres: {self.ring_buffer.available()} / {self.ring_buffer.free_space()}")
         if interval["count"]:
             print(
-                "Δt callback [ms]    : "
-                f"avg={interval['mean_ms']:.2f}  "
-                f"std={interval['std_ms']:.2f}  "
-                f"min={interval['min_ms']:.2f}  "
-                f"max={interval['max_ms']:.2f}  "
-                f"p95={interval['p95_ms']:.2f}  "
-                f"p99={interval['p99_ms']:.2f}"
+                "Δt callback [ms]: "
+                f"avg={interval['mean_ms']:.2f} std={interval['std_ms']:.2f} "
+                f"max={interval['max_ms']:.2f} p95={interval['p95_ms']:.2f}"
             )
-        else:
-            print("Δt callback [ms]    : sin datos")
-
-        processing = consumer_stats["callback_processing_ms"]
         if processing["count"]:
             print(
-                "Procesamiento [ms]  : "
-                f"avg={processing['mean_ms']:.3f}  "
-                f"std={processing['std_ms']:.3f}  "
-                f"max={processing['max_ms']:.3f}"
+                "Procesamiento [ms]: "
+                f"avg={processing['mean_ms']:.3f} max={processing['max_ms']:.3f}"
             )
-        else:
-            print("Procesamiento [ms]  : sin datos")
-
-        samples = consumer_stats["samples_per_call"]
         if samples["count"]:
             print(
-                "Muestras/callback   : "
-                f"avg={samples['mean']:.1f}  "
-                f"min={samples['min']}  "
-                f"max={samples['max']}"
+                "Muestras/callback: "
+                f"avg={samples['mean']:.1f} min={samples['min']} max={samples['max']}"
             )
-        else:
-            print("Muestras/callback   : sin datos")
-
         print(
-            "Pausas > 60 ms      : "
-            f"ventana={consumer_stats['stalls_window']}  "
-            f"total={consumer_stats['stalls_total']}"
+            f"Pausas > {CONSUMER_STALL_THRESHOLD_MS:.0f} ms: "
+            f"ventana={self._consumer_stalls_window} total={self._consumer_stalls_total}"
         )
-        print("-----------------------------------")
+        print("---------------------------------------------------")
 
-        # La ventana de diagnóstico se renueva cada periodo de
-        # estadísticas. Los contadores globales de muestras y TCP
-        # permanecen acumulativos.
         self._consumer_intervals_ms.clear()
         self._consumer_processing_ms.clear()
         self._consumer_samples_per_call.clear()
         self._consumer_stalls_window = 0
 
-    # ========================================================
-    # APAGADO
-    # ========================================================
+    def _stop_receivers(self) -> None:
+        # Un fallo al cerrar un canal no debe impedir cerrar el otro.
+        try:
+            self.receiver.stop()
+        except Exception:
+            logger.exception("Error deteniendo SerialReceiver")
+        try:
+            self.udp_logs.stop()
+        except Exception:
+            logger.exception("Error deteniendo UDPLogReceiver")
 
     def shutdown(self) -> None:
-        """Detiene todos los componentes de la aplicación."""
         if not self.running:
             return
-
         self.running = False
         print("\nDeteniendo aplicación...")
-
         if self.consumer_timer is not None:
             self.consumer_timer.stop()
         if self.stats_timer is not None:
             self.stats_timer.stop()
-
-        try:
-            self.receiver.stop()
-        except Exception as exc:
-            print(f"Advertencia al detener TCPReceiver: {exc}")
-
+        self._stop_receivers()
         try:
             self.plot.stop()
-        except Exception as exc:
-            print(f"Advertencia al detener gráfica: {exc}")
-
-        print("Aplicación detenida correctamente.")
+        except Exception:
+            logger.exception("Error deteniendo gráfica")
+        print("Aplicación detenida.")
 
     def run(self) -> int:
-        """Inicia la aplicación y entra en el event loop de Qt."""
         self.start()
         return self.qt_app.exec()
 
@@ -444,9 +287,7 @@ _application: Optional[PDSApplication] = None
 
 
 def handle_shutdown(signum, frame) -> None:
-    """Manejador de SIGINT/SIGTERM para cierre ordenado."""
     del signum, frame
-
     if _application is not None:
         _application.shutdown()
         if _application.qt_app is not None:
@@ -455,14 +296,14 @@ def handle_shutdown(signum, frame) -> None:
 
 def main() -> int:
     global _application
-
     signal.signal(signal.SIGINT, handle_shutdown)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, handle_shutdown)
     _application = PDSApplication()
-
     try:
         return _application.run()
-    except Exception as exc:
-        print(f"\nERROR FATAL: {exc}")
+    except Exception:
+        logger.exception("Error fatal en PDS-TR")
         _application.shutdown()
         return 1
 
