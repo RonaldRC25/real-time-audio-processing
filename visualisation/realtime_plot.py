@@ -1,332 +1,257 @@
-"""PDS-TR - Unidad I
-Visualización eficiente de la señal adquirida en el dominio del tiempo.
-
-Responsabilidad
----------------
-Mostrar continuamente la señal de entrada recibida desde el ESP32 después
-de su conversión/calibración a voltios.
-
-Este módulo NO realiza:
-- recepción TCP
-- validación del protocolo
-- gestión del Ring Buffer de adquisición
-- calibración ADC -> voltios
-- filtrado digital
-- FFT
-
-Arquitectura
-------------
-TCPReceiver -> RingBuffer -> calibration.py -> metrics.py
-                                             |
-                                             v
-                                      realtime_plot.py
-
-Parámetros de referencia de la Unidad I:
-- Fs efectiva: 16 kHz
-- ventana visible: 0.5 s
-- máximo visible: 8000 muestras
-- refresco GUI: configurable (por defecto 30 Hz)
-
-La optimización visual no modifica las muestras almacenadas ni las que
-posteriormente puedan utilizar otros módulos de procesamiento.
 """
+PDS-TR — panel de visualización profesional en tiempo real.
 
+Colores:
+- Entrada/original: azul.
+- Salida/filtrada: naranja.
+- PSD de entrada: azul.
+- PSD de salida: naranja.
+
+No realiza lectura serial ni modifica el audio. Recibe bloques desde app.py.
+Dependencias: numpy, matplotlib, scipy.
+"""
 from __future__ import annotations
 
-from typing import Optional
-
+from collections import deque
+import time
 import numpy as np
-import pyqtgraph as pg
-from pyqtgraph.Qt import QtCore, QtWidgets
+import matplotlib.pyplot as plt
+from matplotlib.animation import FuncAnimation
+from matplotlib.gridspec import GridSpec
+from matplotlib.ticker import EngFormatter
+from scipy.signal import welch
 
 
 class RealtimePlot:
-    """Interfaz temporal deslizante optimizada para la Unidad I."""
-
     def __init__(
         self,
-        sample_rate: int = 16_000,
-        window_seconds: float = 0.5,
-        update_hz: int = 30,
-        title: str = "PDS-TR — Señal de entrada en tiempo real",
-    ) -> None:
-        if sample_rate <= 0:
-            raise ValueError("sample_rate debe ser mayor que cero.")
-        if window_seconds <= 0:
-            raise ValueError("window_seconds debe ser mayor que cero.")
-        if update_hz <= 0:
-            raise ValueError("update_hz debe ser mayor que cero.")
+        sample_rate: int = 16000,
+        block_samples: int = 160,
+        history_seconds: float = 2.0,
+        n_fft: int = 1024,
+        title: str = "PDS-TR | Monitor de audio en tiempo real",
+    ):
+        if sample_rate <= 0 or block_samples <= 0 or history_seconds <= 0:
+            raise ValueError("Fs, tamaño de bloque e historial deben ser positivos.")
+        self.fs = int(sample_rate)
+        self.block_samples = int(block_samples)
+        self.history_seconds = float(history_seconds)
+        self.n_fft = int(n_fft)
+        self._max_samples = max(self.block_samples, int(self.fs * self.history_seconds))
+        self._input = deque(maxlen=self._max_samples)
+        self._output = deque(maxlen=self._max_samples)
+        self._last_update = 0.0
+        self._frames_received = 0
+        self._dropped_visual_frames = 0
+        self._latest_metrics = {}
+        self._latest_input = np.empty(0, dtype=np.float32)
+        self._latest_output = np.empty(0, dtype=np.float32)
 
-        self.sample_rate = int(sample_rate)
-        self.window_seconds = float(window_seconds)
-        self.update_hz = int(update_hz)
+        self.colors = {
+            "input": "#2F80ED",       # azul
+            "output": "#F2994A",      # naranja
+            "grid": "#344054",
+            "text": "#E7ECF3",
+            "muted": "#9AA4B2",
+            "background": "#101722",
+            "panel": "#172231",
+            "good": "#27AE60",
+        }
 
-        self.max_samples = max(
-            1, int(round(self.sample_rate * self.window_seconds))
+        plt.rcParams.update({
+            "font.family": "DejaVu Sans",
+            "font.size": 9,
+            "axes.titleweight": "semibold",
+            "axes.labelcolor": self.colors["text"],
+            "xtick.color": self.colors["muted"],
+            "ytick.color": self.colors["muted"],
+            "text.color": self.colors["text"],
+            "axes.edgecolor": self.colors["grid"],
+            "figure.facecolor": self.colors["background"],
+            "axes.facecolor": self.colors["panel"],
+            "savefig.facecolor": self.colors["background"],
+        })
+
+        self.fig = plt.figure(figsize=(14, 9), constrained_layout=True)
+        self.fig.suptitle(title, fontsize=16, fontweight="bold", color="#FFFFFF")
+        gs = GridSpec(3, 2, figure=self.fig, height_ratios=[1.2, 1.0, 0.9])
+
+        self.ax_time = self.fig.add_subplot(gs[0, :])
+        self.ax_fft = self.fig.add_subplot(gs[1, 0])
+        self.ax_psd = self.fig.add_subplot(gs[1, 1])
+        self.ax_metrics = self.fig.add_subplot(gs[2, :])
+        self._style_axis(self.ax_time, "Señal temporal", "Tiempo (s)", "Amplitud normalizada")
+        self._style_axis(self.ax_fft, "Espectro de amplitud", "Frecuencia (Hz)", "Amplitud")
+        self._style_axis(self.ax_psd, "Densidad espectral de potencia (Welch)", "Frecuencia (Hz)", "PSD (normalizada²/Hz)")
+        self.ax_metrics.set_facecolor(self.colors["panel"])
+        self.ax_metrics.axis("off")
+
+        (self.line_input,) = self.ax_time.plot([], [], color=self.colors["input"], lw=1.25, label="Entrada · original")
+        (self.line_output,) = self.ax_time.plot([], [], color=self.colors["output"], lw=1.35, label="Salida · filtrada")
+        self.ax_time.legend(loc="upper right", frameon=True, facecolor="#202D3D", edgecolor=self.colors["grid"], labelcolor=self.colors["text"], ncols=2)
+
+        (self.line_fft_input,) = self.ax_fft.plot([], [], color=self.colors["input"], lw=1.35, label="Entrada")
+        (self.line_fft_output,) = self.ax_fft.plot([], [], color=self.colors["output"], lw=1.45, label="Salida")
+        self.ax_fft.legend(loc="upper right", frameon=False, labelcolor=self.colors["text"])
+        (self.line_psd_input,) = self.ax_psd.plot([], [], color=self.colors["input"], lw=1.25, label="Entrada")
+        (self.line_psd_output,) = self.ax_psd.plot([], [], color=self.colors["output"], lw=1.35, label="Salida")
+        self.ax_psd.set_yscale("log")
+        self.ax_psd.legend(loc="upper right", frameon=False, labelcolor=self.colors["text"])
+        self.ax_fft.set_xlim(0, self.fs / 2)
+        self.ax_psd.set_xlim(0, self.fs / 2)
+
+        self.metric_text = self.ax_metrics.text(
+            0.015, 0.92, "Esperando datos del ESP32…",
+            transform=self.ax_metrics.transAxes, va="top", ha="left",
+            fontsize=10, color=self.colors["text"], family="DejaVu Sans Mono"
         )
+        self.status_text = self.fig.text(0.99, 0.012, "SIN DATOS", ha="right", va="bottom", color=self.colors["muted"], fontsize=9)
 
-        # Buffer NumPy fijo para evitar deque -> list -> ndarray en cada frame.
-        self._samples = np.empty(self.max_samples, dtype=np.float32)
-        self._write_index = 0
-        self._sample_count = 0
+        self._ani = None
 
-        # Eje temporal precomputado una sola vez.
-        self._time_axis = (
-            np.arange(self.max_samples, dtype=np.float32)
-            / self.sample_rate
-        )
+    def _style_axis(self, ax, title, xlabel, ylabel):
+        ax.set_title(title, loc="left", pad=8, fontsize=10, color="#FFFFFF")
+        ax.set_xlabel(xlabel)
+        ax.set_ylabel(ylabel)
+        ax.grid(True, color=self.colors["grid"], alpha=0.48, linewidth=0.65)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.spines["left"].set_color(self.colors["grid"])
+        ax.spines["bottom"].set_color(self.colors["grid"])
+        ax.tick_params(axis="both", labelsize=8)
 
-        # Array temporal de trabajo para presentar las muestras en orden
-        # cronológico cuando el buffer circular ha dado la vuelta.
-        self._display_values = np.empty(
-            self.max_samples, dtype=np.float32
-        )
+    @staticmethod
+    def _to_float_array(samples):
+        arr = np.asarray(samples, dtype=np.float32)
+        if arr.ndim != 1:
+            raise ValueError("Los datos de visualización deben ser mono y unidimensionales.")
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("La señal contiene valores NaN o infinitos.")
+        return arr
 
-        self._dirty = False
-        self._metrics_text = ""
-
-        self.app: Optional[QtWidgets.QApplication] = None
-        self.window: Optional[QtWidgets.QWidget] = None
-        self.plot_widget: Optional[pg.PlotWidget] = None
-        self.curve: Optional[pg.PlotDataItem] = None
-        self.metrics_label: Optional[QtWidgets.QLabel] = None
-        self.timer: Optional[QtCore.QTimer] = None
-
-        self._create_gui(title)
-
-    def _create_gui(self, title: str) -> None:
-        """Construye la interfaz sin mezclar texto con el sistema de coordenadas."""
-        self.app = QtWidgets.QApplication.instance()
-        if self.app is None:
-            self.app = QtWidgets.QApplication([])
-
-        self.window = QtWidgets.QWidget()
-        self.window.setWindowTitle(title)
-        self.window.resize(1100, 600)
-
-        layout = QtWidgets.QVBoxLayout(self.window)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(4)
-
-        self.metrics_label = QtWidgets.QLabel("", self.window)
-        self.metrics_label.setAlignment(
-            QtCore.Qt.AlignmentFlag.AlignLeft
-            | QtCore.Qt.AlignmentFlag.AlignVCenter
-        )
-        self.metrics_label.setMinimumHeight(28)
-        layout.addWidget(self.metrics_label, stretch=0)
-
-        self.plot_widget = pg.PlotWidget()
-        self.plot_widget.setLabel("bottom", "Tiempo", units="s")
-        self.plot_widget.setLabel("left", "Amplitud", units="V")
-        self.plot_widget.showGrid(x=True, y=True, alpha=0.25)
-
-        # La GUI controla la escala temporal; el eje Y queda disponible para
-        # el auto-ranging de la señal calibrada.
-        self.plot_widget.setMouseEnabled(x=False, y=True)
-        self.plot_widget.setXRange(
-            0.0, self.window_seconds, padding=0.0
-        )
-
-        self.curve = self.plot_widget.plot(
-            pen=pg.mkPen(width=2),
-            connect="all",
-        )
-
-        # Optimización exclusiva de renderizado:
-        # PyQtGraph reduce puntos solo para dibujarlos. Los datos originales
-        # del buffer no se modifican.
-        self.curve.setDownsampling(auto=True, method="peak")
-        self.curve.setClipToView(True)
-
-        layout.addWidget(self.plot_widget, stretch=1)
-
-        self.timer = QtCore.QTimer(self.window)
-        self.timer.setTimerType(QtCore.Qt.TimerType.PreciseTimer)
-        self.timer.timeout.connect(self._refresh_plot)
-
-        interval_ms = max(
-            1, int(round(1000 / self.update_hz))
-        )
-        self.timer.setInterval(interval_ms)
-
-    def start(self) -> None:
-        """Muestra la ventana e inicia el refresco periódico."""
-        if self.window is None or self.timer is None:
-            raise RuntimeError("La gráfica no está inicializada.")
-
-        self.window.show()
-        self.timer.start()
-
-    def stop(self) -> None:
-        """Detiene el temporizador y cierra la ventana."""
-        if self.timer is not None:
-            self.timer.stop()
-
-        if self.window is not None:
-            self.window.close()
-
-    def append_samples(self, samples_v: np.ndarray) -> None:
-        """Añade muestras calibradas en voltios al historial visible.
-
-        El método está pensado para ser llamado desde el hilo de la GUI
-        (como ocurre actualmente en app.py mediante QTimer).
-        """
-        if not isinstance(samples_v, np.ndarray):
-            raise TypeError("samples_v debe ser un numpy.ndarray.")
-
-        if not np.issubdtype(samples_v.dtype, np.number):
-            raise ValueError("samples_v debe contener datos numéricos.")
-
-        if samples_v.size == 0:
+    def push(self, input_block, output_block, metrics=None):
+        """Publica un bloque de entrada/salida; seguro para ser llamado desde hilo receptor."""
+        x = self._to_float_array(input_block)
+        y = self._to_float_array(output_block)
+        if x.size != y.size:
+            raise ValueError("Entrada y salida deben tener igual número de muestras.")
+        if x.size == 0:
             return
+        # deque append por muestra para limitar memoria; bloques típicos de 160 muestras.
+        self._input.extend(x.tolist())
+        self._output.extend(y.tolist())
+        self._latest_input = x.copy()
+        self._latest_output = y.copy()
+        self._latest_metrics = dict(metrics or {})
+        self._frames_received += 1
 
-        values = np.asarray(
-            samples_v, dtype=np.float32
-        ).reshape(-1)
-
-        if not np.all(np.isfinite(values)):
-            raise ValueError("samples_v contiene valores no finitos.")
-
-        n = values.size
-
-        # Si el bloque es mayor que la ventana, solo conservamos la parte
-        # más reciente que puede visualizarse.
-        if n >= self.max_samples:
-            values = values[-self.max_samples:]
-            n = values.size
-            self._samples[:] = values
-            self._write_index = 0
-            self._sample_count = self.max_samples
-            self._dirty = True
-            return
-
-        end = self._write_index + n
-
-        if end <= self.max_samples:
-            self._samples[self._write_index:end] = values
+    def _spectrum(self, x):
+        if x.size == 0:
+            return np.array([0.0]), np.array([0.0])
+        n = min(x.size, self.n_fft)
+        segment = x[-n:].astype(np.float64)
+        window = np.hanning(n)
+        if not np.any(window):
+            window = np.ones(n)
+        scale = max(float(np.sum(window)), np.finfo(float).eps)
+        spec = np.abs(np.fft.rfft(segment * window, n=self.n_fft)) / scale
+        if self.n_fft % 2 == 0:
+            spec[1:-1] *= 2
         else:
-            first = self.max_samples - self._write_index
-            self._samples[self._write_index:] = values[:first]
-            self._samples[:end - self.max_samples] = values[first:]
+            spec[1:] *= 2
+        freqs = np.fft.rfftfreq(self.n_fft, 1 / self.fs)
+        return freqs, spec
 
-        self._write_index = end % self.max_samples
-        self._sample_count = min(
-            self.max_samples,
-            self._sample_count + n,
-        )
-        self._dirty = True
+    def _psd(self, x):
+        if x.size < 2:
+            return np.array([]), np.array([])
+        nperseg = min(self.n_fft, x.size)
+        freqs, pxx = welch(x.astype(np.float64), fs=self.fs, window="hann",
+                           nperseg=nperseg, noverlap=nperseg // 2,
+                           detrend="constant", scaling="density")
+        return freqs, pxx
 
-    def set_metrics(
-        self,
-        *,
-        vdc: float,
-        vmin: float,
-        vmax: float,
-        vpp: float,
-    ) -> None:
-        """Actualiza las métricas calculadas externamente."""
-        self._metrics_text = (
-            f"VDC: {float(vdc):.3f} V    "
-            f"Vmin: {float(vmin):.3f} V    "
-            f"Vmax: {float(vmax):.3f} V    "
-            f"Vpp: {float(vpp):.3f} V"
-        )
+    @staticmethod
+    def _rms(x):
+        return float(np.sqrt(np.mean(np.square(x.astype(np.float64))))) if x.size else 0.0
 
-        if self.metrics_label is not None:
-            self.metrics_label.setText(self._metrics_text)
-
-    def _copy_chronological_samples(self) -> np.ndarray:
-        """Construye la vista cronológica sin modificar el buffer circular."""
-        n = self._sample_count
-
-        if n == 0:
-            return self._display_values[:0]
-
-        if n < self.max_samples:
-            # Antes de llenar el buffer, las muestras comienzan en índice 0.
-            self._display_values[:n] = self._samples[:n]
-            return self._display_values[:n]
-
-        # Buffer lleno: _write_index apunta a la muestra más antigua.
-        first = self.max_samples - self._write_index
-
-        self._display_values[:first] = self._samples[self._write_index:]
-        self._display_values[first:] = self._samples[:self._write_index]
-
-        return self._display_values
-
-    def _refresh_plot(self) -> None:
-        """Actualiza la curva solo cuando hay nuevas muestras."""
-        if (
-            not self._dirty
-            or self.curve is None
-            or self._sample_count == 0
-        ):
+    def _draw_metrics(self):
+        x = self._latest_input
+        y = self._latest_output
+        if x.size == 0:
+            self.metric_text.set_text("Esperando datos del ESP32…")
             return
+        rms_in, rms_out = self._rms(x), self._rms(y)
+        peak_in = float(np.max(np.abs(x))) if x.size else 0.0
+        peak_out = float(np.max(np.abs(y))) if y.size else 0.0
+        dc_in = float(np.mean(x))
+        dc_out = float(np.mean(y))
+        extra = self._latest_metrics
+        latency = extra.get("latency_ms", None)
+        seq = extra.get("sequence", None)
+        line1 = f"ENTRADA  RMS {rms_in: .5f}   Pico {peak_in: .5f}   Media {dc_in: .5f}"
+        line2 = f"SALIDA   RMS {rms_out: .5f}   Pico {peak_out: .5f}   Media {dc_out: .5f}"
+        line3 = f"Bloques recibidos: {self._frames_received}"
+        if seq is not None:
+            line3 += f"   |   Secuencia: {seq}"
+        if latency is not None:
+            line3 += f"   |   Latencia reportada: {float(latency):.2f} ms"
+        self.metric_text.set_text(line1 + "\n" + line2 + "\n" + line3)
+        self.metric_text.set_color(self.colors["text"])
 
-        values = self._copy_chronological_samples()
-        n = values.size
+    def _update(self, _frame):
+        if not self._input:
+            return (self.line_input, self.line_output, self.line_fft_input,
+                    self.line_fft_output, self.line_psd_input, self.line_psd_output,
+                    self.metric_text, self.status_text)
+        x_hist = np.asarray(self._input, dtype=np.float32)
+        y_hist = np.asarray(self._output, dtype=np.float32)
+        n = min(x_hist.size, y_hist.size)
+        x_hist, y_hist = x_hist[-n:], y_hist[-n:]
+        t = np.arange(n, dtype=np.float64) / self.fs
+        t = t - t[-1] if n else t
+        self.line_input.set_data(t, x_hist)
+        self.line_output.set_data(t, y_hist)
+        self.ax_time.set_xlim(-self.history_seconds, 0)
+        max_abs = max(float(np.max(np.abs(x_hist))), float(np.max(np.abs(y_hist))), 1e-4)
+        self.ax_time.set_ylim(-max_abs * 1.15, max_abs * 1.15)
 
-        # El eje temporal ya fue calculado durante la inicialización.
-        self.curve.setData(
-            self._time_axis[:n],
-            values,
-            skipFiniteCheck=True,
-        )
+        x = self._latest_input
+        y = self._latest_output
+        fx, ax = self._spectrum(x)
+        fy, ay = self._spectrum(y)
+        self.line_fft_input.set_data(fx, ax)
+        self.line_fft_output.set_data(fy, ay)
+        max_amp = max(float(np.max(ax)), float(np.max(ay)), 1e-6)
+        self.ax_fft.set_ylim(0, max_amp * 1.15)
+        self.ax_fft.set_xlim(0, self.fs / 2)
 
-        # NO llamar setXRange() aquí: el rango ya está fijado en _create_gui().
-        self._dirty = False
+        fpx, pxx = self._psd(x)
+        fpy, pyy = self._psd(y)
+        self.line_psd_input.set_data(fpx, np.maximum(pxx, 1e-15))
+        self.line_psd_output.set_data(fpy, np.maximum(pyy, 1e-15))
+        psd_values = np.concatenate([pxx[pxx > 0], pyy[pyy > 0]]) if pxx.size and pyy.size else np.array([])
+        if psd_values.size:
+            self.ax_psd.set_ylim(max(float(np.min(psd_values)) * 0.5, 1e-15),
+                                 max(float(np.max(psd_values)) * 2.0, 1e-14))
+        self._draw_metrics()
+        self.status_text.set_text("EN VIVO  •  16 kHz  •  S24LE")
+        return (self.line_input, self.line_output, self.line_fft_input,
+                self.line_fft_output, self.line_psd_input, self.line_psd_output,
+                self.metric_text, self.status_text)
 
-    def process_events(self) -> None:
-        """Procesa eventos pendientes para integraciones con otro bucle."""
-        if self.app is not None:
-            self.app.processEvents()
+    def show(self, interval_ms: int = 100):
+        """Abre la ventana interactiva; llamar desde el hilo principal."""
+        if self._ani is None:
+            self._ani = FuncAnimation(self.fig, self._update, interval=interval_ms,
+                                      blit=False, cache_frame_data=False)
+        plt.show()
 
-    def run(self) -> int:
-        """Ejecuta el event loop de Qt para la prueba independiente."""
-        self.start()
-        return self.app.exec()
+    def save_snapshot(self, path: str = "PDS_TR_snapshot.png", dpi: int = 160):
+        """Guarda la figura actual."""
+        self.fig.savefig(path, dpi=dpi, bbox_inches="tight")
 
-    @property
-    def buffered_samples(self) -> int:
-        """Número de muestras actualmente almacenadas para visualización."""
-        return self._sample_count
-
-
-if __name__ == "__main__":
-    # Prueba independiente de GUI.
-    # NO representa datos medidos del ESP32.
-    fs = 16_000
-    duration = 2.0
-
-    t = np.arange(
-        int(fs * duration),
-        dtype=np.float32,
-    ) / fs
-
-    test_signal = (
-        1.65 + 0.20 * np.sin(2 * np.pi * 440 * t)
-    ).astype(np.float32)
-
-    plot = RealtimePlot(
-        sample_rate=fs,
-        window_seconds=0.5,
-        update_hz=30,
-    )
-
-    for start in range(0, len(test_signal), 128):
-        block = test_signal[start:start + 128]
-
-        plot.append_samples(block)
-
-        plot.set_metrics(
-            vdc=float(np.mean(block)),
-            vmin=float(np.min(block)),
-            vmax=float(np.max(block)),
-            vpp=float(np.ptp(block)),
-        )
-
-        plot.process_events()
-
-    raise SystemExit(plot.run())
+    def close(self):
+        if self._ani is not None:
+            self._ani.event_source.stop()
+        plt.close(self.fig)

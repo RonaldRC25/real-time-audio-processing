@@ -1,19 +1,13 @@
 """
-Receptor USB-serial para el proyecto PDS-TR.
+Receptor USB-serial PDS1 para audio S24LE empaquetado.
 
-Recibe tramas binarias PDS1 desde el ESP32, resincroniza el flujo,
-valida la cabecera y el payload, contabiliza discontinuidades de secuencia
-y escribe las muestras ADC en un RingBuffer.
-
-Dependencia:
-    pip install pyserial
-
-No realiza calibración, filtrado, FFT ni visualización.
+Recibe tramas con cabecera de 16 bytes y payload de muestras S24LE.
+Decodifica mediante protocol.packet y entrega np.int32 al RingBuffer.
 """
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import deque
 import logging
 import struct
 import threading
@@ -29,14 +23,10 @@ from config.settings import (
     BLOCK_SAMPLES,
     SAMPLE_SIZE_BYTES,
     SAMPLE_RATE,
+    FORMAT_ID_S24LE,
 )
-from protocol.packet import (
-    HEADER_STRUCT,
-    parse_packet,
-    validate_header,
-)
+from protocol.packet import HEADER_STRUCT, parse_packet, validate_header
 from buffer.ring_buffer import RingBuffer
-
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +37,7 @@ MAX_READ_CHUNK = 4096
 
 
 class SerialReceiver:
-    """Receptor serial en un hilo independiente."""
+    """Receptor serial ejecutado en un hilo independiente."""
 
     def __init__(
         self,
@@ -59,7 +49,7 @@ class SerialReceiver:
         expected_num_samples: int = BLOCK_SAMPLES,
     ) -> None:
         if not port or not port.strip():
-            raise ValueError("Debe especificarse un puerto serial, por ejemplo COM5.")
+            raise ValueError("Debe especificarse un puerto serial, por ejemplo COM6.")
         if baudrate <= 0:
             raise ValueError("baudrate debe ser > 0.")
         if timeout <= 0:
@@ -79,11 +69,12 @@ class SerialReceiver:
         self.serial_port: Optional[serial.Serial] = None
         self.thread: Optional[threading.Thread] = None
         self.running = False
+        self._stop_event = threading.Event()
 
         self._stats_lock = threading.Lock()
         self._last_sequence: Optional[int] = None
         self._last_frame_time: Optional[float] = None
-        self._intervals_ms: list[float] = []
+        self._intervals_ms = deque(maxlen=4096)
 
         self.received_packets = 0
         self.lost_packets = 0
@@ -95,7 +86,7 @@ class SerialReceiver:
         self.total_bytes = 0
         self.serial_errors = 0
         self.sample_rate_mismatches = 0
-        self.overrun_events = 0
+        self.format_mismatches = 0
 
     def start(self) -> None:
         """Abre el puerto e inicia el hilo receptor."""
@@ -116,15 +107,15 @@ class SerialReceiver:
         except SerialException:
             self.serial_errors += 1
             logger.exception(
-                "No se pudo abrir el puerto serial %s. Comprueba el puerto COM, "
-                "el controlador y que ningún monitor serial lo esté usando.",
+                "No se pudo abrir el puerto %s. Verifica COM, controlador "
+                "CH340 y que ningún monitor serial lo esté usando.",
                 self.port,
             )
             raise
 
-        # Algunos ESP32 se reinician al abrir el puerto USB-UART.
-        # El parser tolera los bytes de arranque y busca MAGIC_BYTES.
+        # Puede borrar datos que hayan llegado antes de iniciar el hilo.
         self.serial_port.reset_input_buffer()
+        self._stop_event.clear()
         self.running = True
         self.thread = threading.Thread(
             target=self._receive_loop,
@@ -139,25 +130,32 @@ class SerialReceiver:
         )
 
     def _update_sequence(self, sequence: int) -> None:
+        """Detecta huecos con aritmética modular uint32."""
         with self._stats_lock:
-            if self._last_sequence is not None:
-                expected = (self._last_sequence + 1) & UINT32_MASK
-                if sequence != expected:
-                    delta = (sequence - expected) & UINT32_MASK
-                    if delta < UINT32_HALF_RANGE:
-                        self.lost_packets += delta
-                        logger.warning(
-                            "Hueco de secuencia serial: esperado=%u recibido=%u "
-                            "bloques_perdidos=%u",
-                            expected, sequence, delta,
-                        )
-                    else:
-                        self.out_of_order_packets += 1
-                        logger.warning(
-                            "Paquete fuera de orden/duplicado: anterior=%u actual=%u",
-                            self._last_sequence, sequence,
-                        )
-            self._last_sequence = sequence
+            if self._last_sequence is None:
+                self._last_sequence = sequence
+                return
+
+            expected = (self._last_sequence + 1) & UINT32_MASK
+            if sequence == expected:
+                self._last_sequence = sequence
+                return
+
+            delta = (sequence - expected) & UINT32_MASK
+            if 0 < delta < UINT32_HALF_RANGE:
+                self.lost_packets += delta
+                self._last_sequence = sequence
+                logger.warning(
+                    "Hueco de secuencia: esperado=%u recibido=%u perdidos=%u",
+                    expected, sequence, delta,
+                )
+            else:
+                self.out_of_order_packets += 1
+                logger.warning(
+                    "Paquete duplicado/fuera de orden: anterior=%u actual=%u",
+                    self._last_sequence, sequence,
+                )
+                # No mover la referencia ante un duplicado o paquete antiguo.
 
     def _process_frame(self, header: bytes, payload: bytes) -> None:
         try:
@@ -171,10 +169,40 @@ class SerialReceiver:
         if packet.sample_rate != self.expected_sample_rate:
             with self._stats_lock:
                 self.sample_rate_mismatches += 1
-            logger.warning(
-                "Fs recibida=%d Hz; Fs esperada=%d Hz",
+            logger.error(
+                "Fs recibida=%d Hz; esperada=%d Hz. Paquete descartado.",
                 packet.sample_rate, self.expected_sample_rate,
             )
+            return
+
+        if packet.num_samples != self.expected_num_samples:
+            with self._stats_lock:
+                self.invalid_packets += 1
+            logger.error(
+                "Muestras recibidas=%d; esperadas=%d. Paquete descartado.",
+                packet.num_samples, self.expected_num_samples,
+            )
+            return
+
+        if packet.format_id != FORMAT_ID_S24LE:
+            with self._stats_lock:
+                self.format_mismatches += 1
+            logger.error("Formato de audio inesperado; paquete descartado.")
+            return
+
+        # Evita escribir paquetes duplicados o antiguos al ring buffer.
+        with self._stats_lock:
+            previous = self._last_sequence
+
+        if previous is not None:
+            expected = (previous + 1) & UINT32_MASK
+            if packet.sequence != expected:
+                delta = (packet.sequence - expected) & UINT32_MASK
+                if not (0 < delta < UINT32_HALF_RANGE):
+                    with self._stats_lock:
+                        self.out_of_order_packets += 1
+                    logger.warning("Paquete duplicado/antiguo descartado: %u", packet.sequence)
+                    return
 
         self._update_sequence(packet.sequence)
         self.ring_buffer.write(packet.samples)
@@ -183,9 +211,6 @@ class SerialReceiver:
         with self._stats_lock:
             if self._last_frame_time is not None:
                 self._intervals_ms.append((now - self._last_frame_time) * 1000.0)
-                # Limitar memoria en ejecuciones prolongadas.
-                if len(self._intervals_ms) > 4096:
-                    del self._intervals_ms[:2048]
             self._last_frame_time = now
             self.received_packets += 1
             self.total_samples += packet.num_samples
@@ -196,7 +221,7 @@ class SerialReceiver:
         fixed_payload_size = self.expected_num_samples * SAMPLE_SIZE_BYTES
 
         try:
-            while self.running:
+            while self.running and not self._stop_event.is_set():
                 waiting = self.serial_port.in_waiting
                 read_size = min(max(waiting, 1), MAX_READ_CHUNK)
                 chunk = self.serial_port.read(read_size)
@@ -207,11 +232,9 @@ class SerialReceiver:
                     self.total_bytes += len(chunk)
                 buffer.extend(chunk)
 
-                while self.running:
-                    # Buscar el inicio de trama en el flujo de bytes.
+                while self.running and not self._stop_event.is_set():
                     pos = buffer.find(MAGIC_BYTES)
                     if pos < 0:
-                        # Conservar los últimos 3 bytes por si MAGIC queda partido.
                         keep = min(len(buffer), len(MAGIC_BYTES) - 1)
                         discard = len(buffer) - keep
                         if discard:
@@ -230,24 +253,17 @@ class SerialReceiver:
 
                     header = bytes(buffer[:HEADER_SIZE])
                     try:
-                        magic, sequence, sample_rate, num_samples, reserved = (
-                            HEADER_STRUCT.unpack(header)
-                        )
-                        validate_header(
-                            magic, sequence, sample_rate, num_samples, reserved
-                        )
+                        magic, sequence, sample_rate, num_samples, format_id = HEADER_STRUCT.unpack(header)
+                        validate_header(magic, sequence, sample_rate, num_samples, format_id)
                     except (ValueError, struct.error) as exc:
-                        # Avanzar un byte y buscar de nuevo para recuperarse
-                        # de bytes iniciales, ruido o pérdida de alineación.
                         del buffer[0]
                         with self._stats_lock:
                             self.invalid_headers += 1
                             self.resync_bytes += 1
-                        logger.debug("Cabecera serial rechazada: %s", exc)
+                        logger.debug("Cabecera rechazada: %s", exc)
                         continue
 
                     payload_size = num_samples * SAMPLE_SIZE_BYTES
-                    # Defensa adicional para no acumular una trama arbitraria.
                     if payload_size != fixed_payload_size:
                         del buffer[0]
                         with self._stats_lock:
@@ -263,11 +279,11 @@ class SerialReceiver:
                     del buffer[:frame_size]
                     self._process_frame(header, payload)
 
-        except (SerialException, OSError) as exc:
+        except (SerialException, OSError):
             if self.running:
                 with self._stats_lock:
                     self.serial_errors += 1
-                logger.exception("Error de recepción serial: %s", exc)
+                logger.exception("Error de recepción serial.")
         except Exception:
             if self.running:
                 with self._stats_lock:
@@ -284,8 +300,9 @@ class SerialReceiver:
             logger.info("Hilo SerialReceiver finalizado.")
 
     def stop(self) -> None:
-        """Solicita el cierre del hilo y libera el puerto."""
+        """Detiene el hilo y libera el puerto."""
         self.running = False
+        self._stop_event.set()
 
         if self.serial_port is not None:
             try:
@@ -304,12 +321,10 @@ class SerialReceiver:
         logger.info("SerialReceiver detenido.")
 
     @staticmethod
-    def _summary(values: list[float]) -> dict:
+    def _summary(values) -> dict:
         if not values:
-            return {
-                "count": 0, "mean_ms": None, "min_ms": None,
-                "max_ms": None, "p95_ms": None,
-            }
+            return {"count": 0, "mean_ms": None, "min_ms": None,
+                    "max_ms": None, "p95_ms": None}
         ordered = sorted(values)
 
         def percentile(p: float) -> float:
@@ -329,7 +344,7 @@ class SerialReceiver:
         }
 
     def statistics(self) -> dict:
-        """Devuelve una instantánea de los contadores del receptor."""
+        """Devuelve una instantánea thread-safe de las estadísticas."""
         with self._stats_lock:
             result = {
                 "transport": "USB-serial",
@@ -345,8 +360,9 @@ class SerialReceiver:
                 "total_bytes": self.total_bytes,
                 "serial_errors": self.serial_errors,
                 "sample_rate_mismatches": self.sample_rate_mismatches,
+                "format_mismatches": self.format_mismatches,
                 "last_sequence": self._last_sequence,
-                "frame_interval_ms": self._summary(self._intervals_ms),
+                "frame_interval_ms": self._summary(list(self._intervals_ms)),
             }
         result["ring_buffer"] = self.ring_buffer.statistics()
         return result
