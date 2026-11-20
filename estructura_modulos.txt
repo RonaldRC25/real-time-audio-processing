@@ -1,0 +1,117 @@
+ESTRUCTURA Y RELACIONES ENTRE MODULOS - PC_Python
+==================================================
+
+Arbol del proyecto (se omiten .venv, .git y __pycache__):
+
+PC_Python/
+|-- __init__.py
+|-- .gitignore
+|-- README.md
+|-- requirements.txt
+|-- app.py
+|-- buffer/
+|   |-- __init__.py
+|   `-- ring_buffer.py
+|-- config/
+|   |-- __init__.py
+|   `-- settings.py
+|-- models/
+|   |-- __init__.py
+|   `-- state.py
+|-- network/
+|   |-- __init__.py
+|   |-- serial_receiver.py
+|   |-- tcp_receiver.py
+|   |-- tcp_receiver_a.txt
+|   `-- udp_log_receiver.py
+|-- protocol/
+|   |-- __init__.py
+|   `-- packet.py
+|-- processing/
+|   |-- __init__.py
+|   |-- fft.py
+|   |-- filter.py
+|   `-- preprocess.py
+|-- signal_processing/
+|   |-- __init__.py
+|   |-- calibration.py
+|   `-- metrics.py
+|-- utils/
+|   |-- __init__.py
+|   `-- logger.py
+|-- visualisation/
+|   |-- __init__.py
+|   `-- realtime_plot.py
+|-- tests/
+|   |-- __init__.py
+|   |-- test_buffer.py
+|   |-- test_packet.py
+|   |-- test_receiver.py
+|   |-- test_ringbuffer_consumer.py
+|   |-- test_serial_receiver.py
+|   `-- test_udp_log_receiver.py
+`-- pds_tr_fir_antialias/
+    |-- README.txt
+    |-- design_summary.txt
+    |-- fir_antialias.h
+    |-- fir_coefficients.csv
+    |-- verify_response.py
+    `-- pds_tr_fir_antialias/
+        |-- README.txt
+        |-- design_summary.txt
+        |-- fir_antialias.h
+        |-- fir_coefficients.csv
+        `-- verify_response.py
+
+
+RELACIONES ENTRE MODULOS
+========================
+
+Flujo principal de la aplicacion:
+
+  app.py
+    |-- configura el sistema mediante config/settings.py
+    |-- recibe audio con network/serial_receiver.py
+    |      |-- interpreta tramas con protocol/packet.py
+    |      |      `-- consulta constantes de config/settings.py
+    |      `-- escribe las muestras decodificadas en buffer/ring_buffer.py
+    |-- consume bloques de buffer/ring_buffer.py
+    |      |-- convierte las muestras a float con processing/preprocess.py
+    |      |-- filtra la senal con processing/filter.py
+    |      `-- envia entrada y salida a visualisation/realtime_plot.py
+    `-- inicia network/udp_log_receiver.py para diagnosticos UDP
+           `-- obtiene host, puerto y limites de config/settings.py
+
+Relaciones adicionales:
+
+  network/tcp_receiver.py
+    |-- usa config/settings.py, protocol/packet.py y buffer/ring_buffer.py
+    `-- receptor TCP separado; app.py no lo utiliza como entrada activa.
+
+  tests/
+    |-- prueba buffer/ring_buffer.py y protocol/packet.py
+    |-- prueba receptores serial, TCP y UDP de network/
+    `-- prueba el consumo del buffer y la integracion del receptor serial.
+
+  processing/fft.py, signal_processing/calibration.py y
+  signal_processing/metrics.py contienen funciones de procesamiento
+  auxiliares; no aparecen conectadas al flujo de app.py por imports directos.
+  models/state.py y utils/logger.py tampoco aparecen conectados directamente
+  al flujo principal.
+
+  pds_tr_fir_antialias/
+    `-- contiene documentacion, coeficientes y codigo de verificacion
+        del filtro FIR; es un conjunto de archivos separado del flujo Python.
+
+RESUMEN DE DATOS
+================
+
+Puerto serial -> trama PDS1 -> decodificacion S24LE a numpy.int32 ->
+RingBuffer -> normalizacion float32 -> filtro pasa-bajos ->
+visualizacion en tiempo real.
+
+El canal UDP transporta diagnosticos y es independiente del flujo de audio:
+no decodifica muestras ni modifica el RingBuffer.
+
+requirements.txt enumera dependencias externas del proyecto, entre ellas
+NumPy, pyserial, Matplotlib, SciPy y PySide6.
