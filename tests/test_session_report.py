@@ -6,6 +6,8 @@ from utils.session_report import (
     build_final_report,
     format_final_report,
     format_period_line,
+    format_udp_period_line,
+    format_pds2_final_report,
 )
 
 
@@ -220,3 +222,142 @@ def test_udp_window_reports_missing_message_as_expected_and_stale():
     assert snapshot["messages_expected"] == 2
     assert snapshot["seconds_since_last_diag"] == 8.0
     assert snapshot["stale"] is True
+
+
+def test_udp_period_report_shows_firmware_counters_as_delta_and_total():
+    stats = {
+        "packets_received": 4,
+        "valid_json_messages": 4,
+        "diag_messages_received": 4,
+        "diag_messages_expected": 4,
+        "diag_receive_ratio": 1.0,
+        "last_values": {
+            "blocks_processed": 1600,
+            "process_avg_us": 280.0,
+            "process_max_us": 720,
+            "wifi_rssi_dbm": -52,
+            "i2s_read_errors_total": 2,
+            "i2s_write_errors_total": 1,
+            "pds2_frames_enqueued_total": 1600,
+            "pds2_frames_written_total": 1597,
+            "dropped_frames_total": 3,
+            "serial_errors_total": 1,
+        },
+        "counter_deltas": {},
+        "sequence_consistency": {"last_diff": 0, "violations": 0},
+        "decode_errors": 0,
+        "socket_errors": 0,
+    }
+    window = {
+        "messages_received": 1,
+        "messages_expected": 1,
+        "messages_lost_estimated": 0,
+        "seconds_since_last_diag": 0.1,
+        "rssi_dbm": -52,
+        "stale": False,
+        "counter_window_deltas": {
+            "i2s_read_errors_total": 1,
+            "i2s_write_errors_total": 0,
+            "pds2_frames_enqueued_total": 400,
+            "pds2_frames_written_total": 398,
+            "dropped_frames_total": 2,
+            "serial_errors_total": 1,
+        },
+    }
+    line = format_udp_period_line(stats, window)
+    assert "I2S r/w=+1/Σ2/+0/Σ1" in line
+    assert "PDS2 cola=+400/Σ1600 UART=+398/Σ1597" in line
+    assert "drop=+2/Σ3 Serial_err=+1/Σ1" in line
+
+
+def test_pds2_final_report_separates_esp32_and_pc_metrics():
+    serial_stats = {
+        "current_mode": "GRAVES",
+        "received_packets": 1500,
+        "lost_packets": 2,
+        "out_of_order_packets": 0,
+        "total_samples": 240000,
+        "filtered_samples": 240000,
+        "last_sequence": 1501,
+        "parser": {"crc_errors": 1, "invalid_headers": 2},
+    }
+    udp_stats = {
+        "last_values": {
+            "uptime_ms": 15000,
+            "fs_hz": 16000,
+            "block_samples": 160,
+            "block_period_ms": 10.0,
+            "blocks_processed": 1500,
+            "process_avg_us": 300.0,
+            "process_max_us": 800,
+            "input_peak_dbfs": -20.0,
+            "limiter_activations_total": 5,
+            "i2s_read_errors_total": 0,
+            "i2s_write_errors_total": 1,
+            "pds2_frames_enqueued_total": 1499,
+            "pds2_frames_written_total": 1497,
+            "dropped_frames_total": 1,
+            "serial_errors_total": 1,
+            "wifi_rssi_dbm": -54,
+        },
+        "diag_messages_received": 4,
+        "diag_messages_expected": 4,
+        "diag_receive_ratio": 1.0,
+        "valid_json_messages": 4,
+        "packets_received": 4,
+        "decode_errors": 0,
+        "socket_errors": 0,
+        "sequence_consistency": {"last_diff": 0, "violations": 0},
+    }
+    udp_window = {"messages_received": 1, "messages_expected": 1, "rssi_dbm": -54}
+    text = format_pds2_final_report(serial_stats, udp_stats, udp_window)
+    assert "RESUMEN FINAL DE SESIÓN PDS2" in text
+    assert "Tramas completas escritas UART" in text
+    assert "Errores CRC" in text
+    assert "Tramas válidas recibidas" in text
+    assert "Evaluación: WARN" in text
+
+
+def test_pds2_final_report_rejects_final_ack_when_drain_failed():
+    serial_stats = {
+        "received_packets": 1,
+        "total_samples": 160,
+        "last_sequence": 10,
+        "final_ack_received": True,
+        "final_ack_success": False,
+        "final_ack": {"frames": 1, "samples": 160, "drain_status": 1},
+        "pdc2_crc_errors": 2,
+        "end_stream_received": True,
+        "end_stream": {"last_sequence": 10, "frames": 1, "samples": 160},
+        "end_stream_consistent": True,
+        "end_stream_errors": [],
+        "session_close_result": "drain_failed",
+    }
+
+    text = format_pds2_final_report(serial_stats, {}, {})
+
+    assert "FINAL_ACK recibido              : SÍ" in text
+    assert "Estado de drenaje firmware      : TIMEOUT" in text
+    assert "Errores CRC PDC2               : 2" in text
+    assert "FINAL_ACK válido                : NO" in text
+    assert "Evaluación: WARN" in text
+
+
+def test_udp_period_ratio_matches_window_not_session_ratio():
+    stats = {
+        "packets_received": 2,
+        "valid_json_messages": 2,
+        "diag_receive_ratio": 1.0,  # session-wide ratio
+        "last_values": {"wifi_rssi_dbm": -53},
+        "sequence_consistency": {},
+    }
+    window = {
+        "messages_received": 1,
+        "messages_expected": 2,
+        "messages_lost_estimated": 1,
+        "seconds_since_last_diag": 1.0,
+        "stale": False,
+        "counter_window_deltas": {},
+    }
+    line = format_udp_period_line(stats, window)
+    assert "diag +1/2 (50.0%)" in line

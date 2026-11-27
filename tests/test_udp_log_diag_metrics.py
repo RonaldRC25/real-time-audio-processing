@@ -24,7 +24,9 @@ def diag(blocks, **extra):
         "blocks_processed": blocks, "process_avg_us": 276.954, "process_max_us": 717,
         "input_peak_dbfs": -15.07, "limiter_activations_total": 0,
         "i2s_read_errors_total": 0, "i2s_write_errors_total": 0,
-        "dropped_frames_total": 0, "serial_errors_total": 0, "wifi_rssi_dbm": -53,
+        "dropped_frames_total": 0, "serial_errors_total": 0,
+        "pds2_frames_enqueued_total": blocks, "pds2_frames_written_total": blocks,
+        "wifi_rssi_dbm": -53,
     }
     msg.update(extra)
     return json.dumps(msg).encode("utf-8")
@@ -104,7 +106,7 @@ def test_non_diag_and_invalid_messages_are_ignored_by_diag_counters():
     s = rx.statistics()
     assert s["packets_received"] == 3
     assert s["valid_json_messages"] == 1
-    assert s["decode_errors"] == 1
+    assert s["decode_errors"] == 2  # malformed JSON and non-UTF-8 are both decode errors
     assert s["diag_messages_received"] == 0 and s["diag_messages_expected"] == 0
     assert s["diag_receive_ratio"] is None
 
@@ -232,3 +234,28 @@ def test_real_udp_socket_roundtrip():
         assert s["socket_errors"] == 0
     finally:
         rx.stop()
+
+
+def test_pds2_cumulative_counters_track_interval_deltas():
+    rx = make_rx()
+    feed(rx, 400, now=100.0,
+         i2s_read_errors_total=1, i2s_write_errors_total=2,
+         dropped_frames_total=3, serial_errors_total=4,
+         pds2_frames_enqueued_total=400, pds2_frames_written_total=397)
+    # First sample establishes a baseline; the absolute ESP32 totals remain visible.
+    first = rx.window_snapshot(now=101.0)
+    assert first["counter_window_deltas"]["dropped_frames_total"] == 0
+    assert first["last_values"]["dropped_frames_total"] == 3
+
+    feed(rx, 800, now=104.0,
+         i2s_read_errors_total=2, i2s_write_errors_total=3,
+         dropped_frames_total=5, serial_errors_total=5,
+         pds2_frames_enqueued_total=800, pds2_frames_written_total=795)
+    second = rx.window_snapshot(now=105.0)
+    assert second["counter_window_deltas"]["i2s_read_errors_total"] == 1
+    assert second["counter_window_deltas"]["i2s_write_errors_total"] == 1
+    assert second["counter_window_deltas"]["dropped_frames_total"] == 2
+    assert second["counter_window_deltas"]["serial_errors_total"] == 1
+    assert second["counter_window_deltas"]["pds2_frames_enqueued_total"] == 400
+    assert second["counter_window_deltas"]["pds2_frames_written_total"] == 398
+    assert rx.statistics()["counter_deltas"]["dropped_frames_total"] == 2

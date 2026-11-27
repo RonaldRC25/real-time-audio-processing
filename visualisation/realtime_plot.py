@@ -335,6 +335,8 @@ class RealtimePlot:
         self.fig.savefig(path, dpi=dpi, bbox_inches="tight")
 
     def close(self):
-        if self._ani is not None:
+        # Matplotlib may leave event_source=None if the window closes before
+        # the animation timer is fully initialised or already stopped.
+        if self._ani is not None and self._ani.event_source is not None:
             self._ani.event_source.stop()
         plt.close(self.fig)

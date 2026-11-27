@@ -1,7 +1,10 @@
 """
 Configuración global del proyecto PDS-TR.
-Transporte de audio: USB-serial, protocolo PDS1.
+Transporte de audio: USB-serial, protocolo PDS1/PDS2.
 Formato: muestras PCM de 24 bits con signo, empaquetadas en 3 bytes (S24LE).
+
+Actualización: centralización de parámetros de diagnóstico, umbrales de
+evaluación y tiempos de cierre controlado de sesión.
 """
 
 # USB-serial (ajustar al puerto COM real)
@@ -53,12 +56,10 @@ TCP_BACKLOG = 1
 TCP_TIMEOUT = 5.0
 
 # =============================================================================
-# PDS-TR | Métricas de sesión — AÑADIR AL FINAL de config/settings.py
-# Requiere que ya existan: HEADER_SIZE, BLOCK_SAMPLES, SAMPLE_SIZE_BYTES,
-# SAMPLE_RATE y FORMAT_ID_S24LE.
+# PDS-TR | Métricas de sesión y cierre controlado
 # =============================================================================
 
-# --- Derivados de la trama PDS1 ----------------------------------------------
+# --- Derivados de la trama ----------------------------------------------------
 FRAME_SIZE_BYTES = HEADER_SIZE + BLOCK_SAMPLES * SAMPLE_SIZE_BYTES   # 496
 BLOCK_PERIOD_MS = 1000.0 * BLOCK_SAMPLES / SAMPLE_RATE               # 10.0
 EXPECTED_FRAME_RATE_HZ = SAMPLE_RATE / BLOCK_SAMPLES                 # 100.0
@@ -67,30 +68,58 @@ EXPECTED_FRAME_RATE_HZ = SAMPLE_RATE / BLOCK_SAMPLES                 # 100.0
 REPORT_PERIOD_S = 4.0
 
 # --- Telemetría UDP del firmware ----------------------------------------------
-# DEBE coincidir con DIAG_REPORT_MS del .ino (hoy 4000 ms = 400 bloques).
+# DEBE coincidir con DIAG_REPORT_MS del firmware (hoy 4000 ms = 400 bloques).
 DIAG_REPORT_MS = 4000
 DIAG_PERIOD_BLOCKS = round(DIAG_REPORT_MS * SAMPLE_RATE / (1000 * BLOCK_SAMPLES))
-# Sin JSON durante UDP_STALE_FACTOR × periodo => "sin datos".
+# Sin JSON durante UDP_STALE_FACTOR × periodo => telemetría obsoleta.
 UDP_STALE_FACTOR = 1.5
 
-# --- Consistencia ESP32 <-> PC -------------------------------------------------
+# --- Consistencia ESP32 <-> PC ------------------------------------------------
 # |blocks_processed - (última_secuencia_serial + 1)| permitido, en tramas.
-# 50 tramas = 0,5 s; un valor mayor indica retardo de UDP/serial o reinicio.
 CONSISTENCY_TOLERANCE_FRAMES = 50
 
-# --- Reinicio del emisor ---------------------------------------------------------
-# Tramas consecutivas con secuencia "antigua" y correlativa entre sí que se
-# interpretan como reinicio del ESP32 (la secuencia vuelve a 0).
+# --- Reinicio del emisor ------------------------------------------------------
 SEQUENCE_RESTART_FRAMES = 3
 
-# --- Umbrales de evaluación (los usará utils/session_report.py) ------------------
+# --- Umbrales de evaluación (utils/session_report.py) -------------------------
 UDP_MIN_RECEIVE_RATIO = 0.95      # WARN si recibidos/esperados < 95 %
 ESP32_LOAD_WARN_PCT = 50.0        # WARN si la carga media de cómputo supera 50 %
 FRAME_RATE_TOLERANCE_PCT = 0.5    # WARN si la tasa efectiva se desvía > 0,5 %
 
-# --- Coherencia con el firmware ---------------------------------------------------
-# El .ino escribe 0x0018 en el campo 'reserved' de la cabecera (PCM S24LE).
+# --- Cierre controlado de sesión ----------------------------------------------
+# Tiempo máximo (s) para esperar telemetría final UDP y ACK serial antes de
+# forzar el cierre. 0 deshabilita la espera de confirmación final.
+SESSION_FINAL_ACK_TIMEOUT_S = 6.0
+# Tiempo máximo (s) para drenar bytes pendientes del receptor serial en cierre
+# normal antes de forzar el cierre del puerto.
+SERIAL_DRAIN_TIMEOUT_S = 1.5
+# Tiempo máximo (s) de espera del hilo receptor en cierre forzado.
+SERIAL_FORCED_JOIN_TIMEOUT_S = 2.0
+
+# --- Validaciones de configuración --------------------------------------------
+if SAMPLE_RATE <= 0 or BLOCK_SAMPLES <= 0:
+    raise ValueError("SAMPLE_RATE y BLOCK_SAMPLES deben ser positivos")
+if DIAG_REPORT_MS <= 0 or DIAG_PERIOD_BLOCKS <= 0:
+    raise ValueError("DIAG_REPORT_MS / DIAG_PERIOD_BLOCKS deben ser positivos")
+if UDP_STALE_FACTOR <= 0:
+    raise ValueError("UDP_STALE_FACTOR debe ser positivo")
+if SESSION_FINAL_ACK_TIMEOUT_S < 0 or SERIAL_DRAIN_TIMEOUT_S < 0:
+    raise ValueError("Los timeouts de cierre no pueden ser negativos")
+
+# --- Coherencia con el firmware -----------------------------------------------
+# El firmware escribe 0x0018 en el campo 'reserved' de la cabecera (PCM S24LE).
 if FORMAT_ID_S24LE != 0x0018:
     raise ValueError(
         f"FORMAT_ID_S24LE={FORMAT_ID_S24LE:#06x} no coincide con el firmware (0x0018)."
     )
+
+
+# --- PDS2/PDC2 v0.4.0 (separado de la trama PDS1 legacy) -------------------
+PDS2_SERIAL_BAUDRATE = 1_500_000
+PDS2_HANDSHAKE_TIMEOUT_S = 5.0
+PDS2_STARTUP_DELAY_S = 2.5
+
+if PDS2_SERIAL_BAUDRATE <= 0 or PDS2_HANDSHAKE_TIMEOUT_S <= 0:
+    raise ValueError("Baudrate y timeout de handshake PDS2 deben ser positivos")
+if PDS2_STARTUP_DELAY_S < 0:
+    raise ValueError("PDS2_STARTUP_DELAY_S no puede ser negativo")

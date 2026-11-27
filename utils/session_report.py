@@ -1,4 +1,4 @@
-"""Pure evaluation and formatting of session receiver metrics."""
+"""Evaluación y formato de los informes de sesión PDS-TR."""
 from __future__ import annotations
 
 import math
@@ -23,9 +23,18 @@ from config.settings import (
     DIAG_REPORT_MS,
 )
 
-_STATUS_ORDER = {"OK": 0, "WARN": 1, "FAIL": 2}
+__all__ = [
+    "build_final_report",
+    "format_final_report",
+    "format_period_line",
+    "format_udp_period_line",
+    "format_pds2_final_report",
+    "supports_color",
+]
+
+_STATUS_ORDER = {"OK": 0, "WARN": 1, "INCOMPLETE": 2, "FAIL": 3}
 _NUMBER_PATTERN = re.compile(r"(?<![\w])[-+]?\d+(?:\.\d+)?%?")
-_STATUS_PATTERN = re.compile(r"\b(OK|WARN|FAIL)\b")
+_STATUS_PATTERN = re.compile(r"\b(OK|WARN|INCOMPLETE|FAIL)\b")
 
 
 def _number(values: Mapping[str, Any], key: str) -> Optional[float]:
@@ -95,7 +104,7 @@ def _colorize_report(text: str, enabled: bool) -> str:
 
         def style_status(match: re.Match[str]) -> str:
             status = match.group()
-            color = {"OK": "32", "WARN": "33", "FAIL": "31"}[status]
+            color = {"OK": "32", "WARN": "33", "INCOMPLETE": "35", "FAIL": "31"}.get(status, "0")
             return _paint(status, f"1;{color}", True)
 
         styled_lines.append(_STATUS_PATTERN.sub(style_status, line))
@@ -554,6 +563,79 @@ def format_period_line(
     return _colorize_report(line, color)
 
 
+def format_udp_period_line(
+    udp_stats: Mapping[str, Any],
+    udp_window: Mapping[str, Any],
+    *,
+    color: bool = False,
+) -> str:
+    """Formatea una ventana UDP y los deltas de contadores del firmware."""
+    received = int(_number(udp_window, "messages_received") or 0)
+    expected = int(_number(udp_window, "messages_expected") or 0)
+    ratio = received / expected if expected else None
+    ratio_text = f"{ratio * 100:.1f}%" if ratio is not None else "N/D"
+    lost = int(_number(udp_window, "messages_lost_estimated") or 0)
+    age = _number(udp_window, "seconds_since_last_diag")
+    age_text = f"{age:.1f} s" if age is not None else "N/D"
+    rssi = _number(udp_window, "rssi_dbm")
+    if rssi is None:
+        values = _nested(udp_stats, "last_values")
+        if not values:
+            values = _nested(udp_stats, "numeric_last_values")
+        rssi = _number(values, "wifi_rssi_dbm")
+    consistency = _nested(udp_stats, "sequence_consistency")
+    difference = _number(consistency, "last_diff")
+    violations = int(_number(consistency, "violations") or 0)
+
+    deltas = _nested(udp_window, "counter_window_deltas")
+    values = _nested(udp_stats, "last_values")
+    if not values:
+        values = _nested(udp_stats, "numeric_last_values")
+
+    def counter(key: str) -> Optional[str]:
+        delta = _number(deltas, key)
+        total = _number(values, key)
+        if delta is None and total is None:
+            return None
+        delta_text = f"{delta:+.0f}" if delta is not None else "+0"
+        total_text = f"{total:.0f}" if total is not None else "N/D"
+        return f"{delta_text}/Σ{total_text}"
+
+    parts = [
+        f"UDP | diag +{received}/{expected} ({ratio_text})",
+        f"perdidos≈{lost}",
+        f"último hace {age_text}",
+        f"RSSI={rssi:.0f} dBm" if rssi is not None else "RSSI=N/D",
+        f"seq_diff={difference if difference is not None else 'N/D'}",
+        f"violaciones={violations}",
+    ]
+
+    read_errors = counter("i2s_read_errors_total")
+    write_errors = counter("i2s_write_errors_total")
+    if read_errors is not None or write_errors is not None:
+        parts.append(
+            f"I2S r/w={read_errors or '+0/ΣN/D'}/{write_errors or '+0/ΣN/D'}"
+        )
+
+    enqueued = counter("pds2_frames_enqueued_total")
+    written = counter("pds2_frames_written_total")
+    if enqueued is not None or written is not None:
+        parts.append(f"PDS2 cola={enqueued or '+0/ΣN/D'} UART={written or '+0/ΣN/D'}")
+
+    dropped = counter("dropped_frames_total")
+    serial_errors = counter("serial_errors_total")
+    if dropped is not None or serial_errors is not None:
+        parts.append(
+            f"drop={dropped or '+0/ΣN/D'} "
+            f"Serial_err={serial_errors or '+0/ΣN/D'}"
+        )
+
+    incomplete = received < expected or udp_window.get("stale") is True
+    status = "WARN" if incomplete or violations else "OK"
+    parts.append(status)
+    return _colorize_report(" | ".join(parts), color)
+
+
 def build_final_report(
     serial_stats: Mapping[str, Any],
     serial_window: Mapping[str, Any],
@@ -648,6 +730,185 @@ def format_final_report(
         "",
         f"Consistencia ESP32 ↔ PC         : {consistency}",
         f"Evaluación                      : {evaluation}",
+        "=" * 66,
+    ]
+    return _colorize_report("\n".join(lines), color)
+
+
+def format_pds2_final_report(
+    serial_stats: Mapping[str, Any],
+    udp_stats: Mapping[str, Any],
+    udp_window: Mapping[str, Any],
+    *,
+    color: bool = False,
+) -> str:
+    """Evalúa y formatea las métricas finales de recepción PDS2.
+
+    Distingue claramente:
+    - Estadísticas del PC (tramas válidas, pérdidas por secuencia, etc.)
+    - Estadísticas del firmware (encoladas, escritas por UART, etc.)
+    - Estado de telemetría final vs periódica
+    - Resultado de cierre (normal / timeout / forzado)
+    """
+    parser = _nested(serial_stats, "parser")
+    udp_values = _nested(udp_stats, "last_values")
+    if not udp_values:
+        udp_values = _nested(udp_stats, "numeric_last_values")
+    consistency = _nested(udp_stats, "sequence_consistency")
+
+    received = int(_number(serial_stats, "received_packets") or 0)
+    lost = int(_number(serial_stats, "lost_packets") or 0)
+    duplicates = int(_number(serial_stats, "duplicate_packets") or 0)
+    out_of_order = int(_number(serial_stats, "out_of_order_packets") or 0)
+    serial_errors = int(_number(serial_stats, "serial_errors") or 0)
+    crc_errors = int(_number(parser, "crc_errors") or 0)
+    pdc2_crc_errors = int(_number(serial_stats, "pdc2_crc_errors") or 0)
+    pdc2_invalid_frames = int(_number(serial_stats, "pdc2_invalid_frames") or 0)
+    invalid_headers = int(_number(parser, "invalid_headers") or 0)
+    udp_received = int(_number(udp_stats, "diag_messages_received") or 0)
+    udp_expected = int(_number(udp_stats, "diag_messages_expected") or 0)
+    window_expected = int(_number(udp_window, "total_expected") or 0)
+    udp_expected = max(udp_expected, window_expected)
+    udp_ratio = udp_received / udp_expected if udp_expected else None
+    process_avg = _number(udp_values, "process_avg_us")
+    process_max = _number(udp_values, "process_max_us")
+    load_pct = (
+        process_avg / (BLOCK_PERIOD_MS * 1000.0) * 100.0
+        if process_avg is not None
+        else None
+    )
+    rssi = _number(udp_window, "rssi_dbm")
+    if rssi is None:
+        rssi = _number(udp_values, "wifi_rssi_dbm")
+    sequence_violations = int(_number(consistency, "violations") or 0)
+    udp_errors = sum(
+        int(_number(udp_stats, key) or 0)
+        for key in ("socket_errors", "decode_errors", "oversize_messages", "structure_errors")
+    )
+
+    # Información de cierre y snapshot final
+    close_result = serial_stats.get("session_close_result") or serial_stats.get("close_mode") or "N/D"
+    final_snapshot = bool(udp_stats.get("final_snapshot_received"))
+    close_duration = _number(serial_stats, "close_duration_s")
+    frames_during_close = int(_number(serial_stats, "frames_during_close") or 0)
+    incomplete_at_end = int(_number(serial_stats, "incomplete_frames_at_end") or 0)
+    pending_input = int(_number(serial_stats, "pending_input_samples") or 0)
+    pending_filtered = int(_number(serial_stats, "pending_filtered_samples") or 0)
+    final_ack_received = bool(serial_stats.get("final_ack_received"))
+    final_ack_serial = bool(serial_stats.get("final_ack_success"))
+    final_ack_info = _nested(serial_stats, "final_ack")
+    drain_status = _number(final_ack_info, "drain_status")
+    drain_status_names = {0: "OK", 1: "TIMEOUT", 2: "ERROR"}
+    drain_status_text = (
+        drain_status_names.get(int(drain_status), "INVÁLIDO")
+        if drain_status is not None else "N/D"
+    )
+    end_stream_info = _nested(serial_stats, "end_stream")
+    end_stream_consistent = serial_stats.get("end_stream_consistent") is True
+    end_stream_errors = serial_stats.get("end_stream_errors") or []
+    end_stream_status = (
+        "CONSISTENTE" if end_stream_consistent
+        else "INCONSISTENTE" if serial_stats.get("end_stream_received")
+        else "NO RECIBIDO"
+    )
+    raw_session_id = serial_stats.get("session_id")
+    expected_session_id = None
+    if raw_session_id:
+        try:
+            raw_sid = bytes.fromhex(str(raw_session_id))
+            if len(raw_sid) == 8:
+                expected_session_id = (
+                    raw_sid[0:4][::-1].hex().upper()
+                    + raw_sid[4:8][::-1].hex().upper()
+                )
+            else:
+                expected_session_id = str(raw_session_id).upper()
+        except ValueError:
+            expected_session_id = str(raw_session_id).upper()
+    final_session_id = udp_stats.get("final_snapshot_session_id")
+    final_session_matches = (
+        expected_session_id is None
+        or (
+            final_session_id is not None
+            and str(expected_session_id).upper() == str(final_session_id).upper()
+        )
+    )
+
+    # Evaluación según reglas del reporte técnico
+    if received == 0:
+        evaluation = "FAIL (sin tramas PDS2 válidas)"
+    elif not final_snapshot and close_result in ("timeout", "forced"):
+        # Datos insuficientes para evaluación completa cuando se requiere snapshot final
+        evaluation = "INCOMPLETE (snapshot final no confirmado)"
+    elif (
+        lost or duplicates or out_of_order or serial_errors or crc_errors
+        or pdc2_crc_errors or pdc2_invalid_frames or invalid_headers
+        or sequence_violations or udp_errors
+        or (udp_ratio is not None and udp_ratio < UDP_MIN_RECEIVE_RATIO)
+        or (load_pct is not None and load_pct > ESP32_LOAD_WARN_PCT)
+        or close_result in ("timeout", "forced")
+        or not final_snapshot
+        or close_result in ("drain_failed", "integrity_failed", "unverified")
+        or not final_ack_serial
+        or not end_stream_consistent
+        or not final_session_matches
+    ):
+        evaluation = "WARN (revisar métricas)"
+    else:
+        evaluation = "OK"
+
+    lines = [
+        "=" * 66,
+        "PDS-TR | RESUMEN FINAL DE SESIÓN PDS2",
+        "=" * 66,
+        f"Modo observado                  : {serial_stats.get('current_mode', 'N/D') or 'N/D'}",
+        f"Última secuencia                : {serial_stats.get('last_sequence', 'N/D')}",
+        f"Estado de cierre                : {close_result}",
+        f"Duración de cierre              : {close_duration:.3f} s"
+        if close_duration is not None else "Duración de cierre              : N/D",
+        f"Snapshot final UDP              : {'CONFIRMADO' if final_snapshot else 'NO RECIBIDO'}",
+        f"ID de sesión UDP final          : {final_session_id or 'N/D'}",
+        f"ID de sesión coincide           : {'SÍ' if final_session_matches else 'NO'}",
+        f"END_STREAM                      : {end_stream_status}",
+        f"FINAL_ACK recibido              : {'SÍ' if final_ack_received else 'NO'}",
+        f"Estado de drenaje firmware      : {drain_status_text}",
+        f"FINAL_ACK válido                : {'SÍ' if final_ack_serial else 'NO'}",
+        f"Contadores END_STREAM           : {end_stream_info or 'N/D'}",
+        f"Incidencias END_STREAM          : {'; '.join(end_stream_errors) if end_stream_errors else 'ninguna'}",
+        "",
+        "1. Recepción serial en el PC",
+        f"  Tramas válidas recibidas       : {received}",
+        f"  Tramas perdidas (secuencia)    : {lost}",
+        f"  Duplicadas / fuera de orden    : {duplicates}/{out_of_order}",
+        f"  Muestras de entrada            : {int(_number(serial_stats, 'total_samples') or 0)}",
+        f"  Muestras filtradas             : {int(_number(serial_stats, 'filtered_samples') or 0)}",
+        f"  Errores CRC                    : {crc_errors}",
+        f"  Errores CRC PDC2               : {pdc2_crc_errors}",
+        f"  Tramas PDC2 inválidas          : {pdc2_invalid_frames}",
+        f"  Cabeceras inválidas            : {invalid_headers}",
+        f"  Errores seriales               : {serial_errors}",
+        f"  Tramas durante cierre          : {frames_during_close}",
+        f"  Tramas incompletas al final    : {incomplete_at_end}",
+        f"  Muestras pendientes (input)    : {pending_input}",
+        f"  Muestras pendientes (filtrado) : {pending_filtered}",
+        "",
+        "2. Estadísticas del firmware (telemetría)",
+        f"  Tramas PDS2 encoladas          : {int(_number(udp_values, 'pds2_frames_enqueued_total') or 0)}",
+        f"  Tramas completas escritas UART : {int(_number(udp_values, 'pds2_frames_written_total') or 0)}",
+        f"  Carga media ESP32              : {load_pct:.2f} %" if load_pct is not None else "  Carga media ESP32              : N/D",
+        f"  Tiempo medio / máximo          : {process_avg:.1f}/{process_max:.0f} µs"
+        if process_avg is not None and process_max is not None
+        else "  Tiempo medio / máximo          : N/D",
+        "",
+        "3. Telemetría UDP",
+        f"  Diagnósticos recibidos         : {udp_received}/{udp_expected}",
+        f"  Ratio de recepción             : {f'{udp_ratio * 100:.1f} %' if udp_ratio is not None else 'N/D'}",
+        f"  RSSI final                     : {rssi:.0f} dBm" if rssi is not None else "  RSSI final                     : N/D",
+        f"  Errores UDP                    : {udp_errors}",
+        f"  Violaciones de secuencia       : {sequence_violations}",
+        f"  Telemetría obsoleta            : {'SÍ' if udp_window.get('stale') else 'NO'}",
+        "",
+        f"Evaluación: {evaluation}",
         "=" * 66,
     ]
     return _colorize_report("\n".join(lines), color)

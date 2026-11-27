@@ -12,6 +12,12 @@ from protocol.pds2 import (
     GRAVES_PAYLOAD_BYTES, ORIGINAL_FRAME_BYTES, GRAVES_FRAME_BYTES,
     decode_s24le,
 )
+from protocol.control import (
+    PDC2CRCError,
+    PDC2StreamParser,
+    PDC2Type,
+    encode_pdc2_frame,
+)
 
 
 def encode_s24le(values):
@@ -117,6 +123,41 @@ class TestPDS2Parser(unittest.TestCase):
     def test_pds1_can_be_disabled(self):
         parser = PDS2StreamParser(accept_pds1=False)
         self.assertEqual(parser.feed(make_pds1()), [])
+
+
+class TestPDC2Parser(unittest.TestCase):
+    def test_fragmented_frame_and_candidate_parser_share_validation(self):
+        session_id = b"session1"
+        payload = struct.pack("<IIII", 17, 4, 640, 40) + bytes(8)
+        encoded = encode_pdc2_frame(PDC2Type.END_STREAM, session_id, payload)
+        parser = PDC2StreamParser()
+
+        self.assertEqual(parser.feed(encoded[:9]), [])
+        frame = parser.feed(encoded[9:])[0]
+        self.assertEqual(frame.decode_end_stream()["last_sequence"], 17)
+        self.assertEqual(parser.parse_candidate(encoded), frame)
+
+    def test_final_ack_rejects_unknown_drain_status(self):
+        session_id = b"session1"
+        payload = struct.pack("<II", 4, 640) + bytes((3, 1)) + bytes(10)
+        frame = PDC2StreamParser().feed(
+            encode_pdc2_frame(PDC2Type.FINAL_ACK, session_id, payload)
+        )[0]
+
+        with self.assertRaisesRegex(ValueError, "drain_status"):
+            frame.decode_final_ack()
+
+    def test_crc_failure_is_shared_by_stream_and_candidate_parser(self):
+        encoded = bytearray(
+            encode_pdc2_frame(PDC2Type.SYNC_OK, b"session1", bytes(16))
+        )
+        encoded[-1] ^= 0x01
+        parser = PDC2StreamParser()
+
+        self.assertEqual(parser.feed(bytes(encoded)), [])
+        self.assertEqual(parser.stats["crc_errors"], 1)
+        with self.assertRaises(PDC2CRCError):
+            parser.parse_candidate(encoded)
 
 
 if __name__ == "__main__":

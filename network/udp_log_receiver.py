@@ -1,16 +1,14 @@
 """Receptor UDP de diagnóstico para PDS-TR.
 
-Canal independiente del flujo binario PDS1 por USB-serial.
+Canal independiente del flujo binario PDS1/PDS2 por USB-serial.
 La configuración de host, puerto y límites se obtiene de config.settings.
 - No recibe muestras de audio ni modifica el RingBuffer.
 - Consolida la salida en reportes cada 4 s.
 - Presenta un resumen acumulado al detener el receptor.
-- Estima mensajes esperados/perdidos a partir de blocks_processed (el firmware
-  envía un JSON cada DIAG_PERIOD_BLOCKS bloques) y, si se le entrega un
-  sequence_provider, comprueba la consistencia con la secuencia serial.
+- Estima mensajes esperados/perdidos a partir de blocks_processed.
+- Distingue telemetría periódica de telemetría final (event_type / final_snapshot).
+- Detecta telemetría obsoleta y ausencia de snapshot final confirmado.
 - console_reports=False silencia el reporte propio (lo imprime la aplicación).
-- Acepta mensajes UTF-8; si el datagrama contiene JSON, intenta extraer
-  campos de diagnóstico sin exigir un esquema específico.
 """
 from __future__ import annotations
 
@@ -33,7 +31,6 @@ from config.settings import (
 logger = logging.getLogger(__name__)
 
 # Semántica de los campos de diagnóstico PDS-TR.
-# No calcular medias de contadores acumulativos ni de máximos acumulados.
 CUMULATIVE_COUNTER_FIELDS = {
     "blocks_processed",
     "limiter_activations_total",
@@ -41,6 +38,9 @@ CUMULATIVE_COUNTER_FIELDS = {
     "i2s_write_errors_total",
     "dropped_frames_total",
     "serial_errors_total",
+    "pds2_frames_enqueued_total",
+    "pds2_frames_written_total",
+    "diag_messages_sent",
 }
 CUMULATIVE_TIME_FIELDS = {"uptime_ms"}
 CUMULATIVE_MAX_FIELDS = {"process_max_us"}
@@ -92,7 +92,8 @@ class _Console:
 
 
 class UDPLogReceiver:
-    """Receptor UDP con reportes periódicos y resumen final acumulativo."""
+    """Receptor UDP con reportes periódicos, detección de snapshot final y
+    clasificación de errores de recepción."""
 
     def __init__(
         self,
@@ -110,6 +111,7 @@ class UDPLogReceiver:
         stale_factor: float = UDP_STALE_FACTOR,
         sequence_provider: Optional[Callable[[], Optional[int]]] = None,
         consistency_tolerance_frames: int = CONSISTENCY_TOLERANCE_FRAMES,
+        expected_session_id: Optional[str] = None,
     ) -> None:
         if not 0 <= port <= 65535:
             raise ValueError("port debe estar entre 0 y 65535")
@@ -137,6 +139,7 @@ class UDPLogReceiver:
         self.stale_factor = float(stale_factor)
         self.sequence_provider = sequence_provider
         self.consistency_tolerance_frames = int(consistency_tolerance_frames)
+        self.expected_session_id = expected_session_id
         self.console = _Console(color)
 
         self._socket: Optional[socket.socket] = None
@@ -153,27 +156,65 @@ class UDPLogReceiver:
         self._last_payload: Any = None
         self._last_report_at: Optional[float] = None
 
+        # Contadores de error clasificados
         self._packets_received = 0
         self._bytes_received = 0
-        self._decode_errors = 0
+        self._decode_errors = 0          # JSON / UTF-8
+        self._structure_errors = 0       # no es objeto / campos requeridos
+        self._numeric_errors = 0         # valor numérico inválido
         self._oversize_messages = 0
         self._socket_errors = 0
         self._valid_json_messages = 0
         self._message_types: Counter[str] = Counter()
         self._last_values: dict[str, Any] = {}
-        # Estadística solo para mediciones instantáneas.
         self._measurement_max: dict[str, float] = {}
         self._measurement_sum: dict[str, float] = {}
         self._measurement_count: Counter[str] = Counter()
         self._measurement_min: dict[str, float] = {}
-        # Seguimiento de contadores y campos por tipo, sin promediar acumulados.
         self._counter_previous: dict[str, float] = {}
         self._counter_deltas: dict[str, float] = {}
+        self._counter_window_deltas: dict[str, float] = {}
         self._counter_resets: Counter[str] = Counter()
         self._field_min: dict[str, float] = {}
         self._field_max: dict[str, float] = {}
         self._field_count: Counter[str] = Counter()
+
+        # Snapshot final
+        self._final_snapshot_received = False
+        self._final_snapshot_at: Optional[float] = None
+        self._final_snapshot_payload: Optional[dict] = None
+        self._final_snapshot_session_id: Optional[str] = None
+        self._rejected_final_other_session = 0
+        self._rejected_session_mismatch = 0
+        self._rejected_missing_session = 0
+
         self._reset_diag_locked()
+
+    @staticmethod
+    def _normalize_session_id(session_id: Any) -> Optional[str]:
+        if session_id is None:
+            return None
+        value = str(session_id).strip().upper()
+        value = value.replace("0X", "").replace("-", "").replace(":", "").replace(" ", "")
+        return value or None
+
+    def set_expected_session_id(self, session_id: Optional[str]) -> None:
+        """Asocia el receptor UDP con la sesión PDS2 activa."""
+        normalized = self._normalize_session_id(session_id)
+        with self._lock:
+            if normalized != self.expected_session_id:
+                self.expected_session_id = normalized
+                # No mezclar secuencias ni deltas si el identificador cambia en ejecución.
+                self._reset_diag_locked()
+                self._counter_previous.clear()
+                self._counter_deltas.clear()
+                self._counter_window_deltas.clear()
+                self._last_blocks = None
+                self._last_diag_at = None
+                self._final_snapshot_received = False
+                self._final_snapshot_at = None
+                self._final_snapshot_payload = None
+                self._final_snapshot_session_id = None
 
     def _reset_diag_locked(self) -> None:
         """Estado de la telemetría de diagnóstico (mensajes esperados y consistencia)."""
@@ -190,6 +231,7 @@ class UDPLogReceiver:
         self._reset_diag_window_locked()
 
     def _reset_diag_window_locked(self) -> None:
+        self._counter_window_deltas.clear()
         self._win_diag_received = 0
         self._win_diag_expected = 0
         self._win_diag_lost = 0
@@ -222,6 +264,8 @@ class UDPLogReceiver:
             self._packets_received = 0
             self._bytes_received = 0
             self._decode_errors = 0
+            self._structure_errors = 0
+            self._numeric_errors = 0
             self._oversize_messages = 0
             self._socket_errors = 0
             self._valid_json_messages = 0
@@ -233,10 +277,18 @@ class UDPLogReceiver:
             self._measurement_min.clear()
             self._counter_previous.clear()
             self._counter_deltas.clear()
+            self._counter_window_deltas.clear()
             self._counter_resets.clear()
             self._field_min.clear()
             self._field_max.clear()
             self._field_count.clear()
+            self._final_snapshot_received = False
+            self._final_snapshot_at = None
+            self._final_snapshot_payload = None
+            self._final_snapshot_session_id = None
+            self._rejected_final_other_session = 0
+            self._rejected_session_mismatch = 0
+            self._rejected_missing_session = 0
             self._reset_diag_locked()
 
         self._thread = threading.Thread(
@@ -249,7 +301,7 @@ class UDPLogReceiver:
             self.console.line("Estado", self.console.paint("ESCUCHANDO", self.console.GREEN))
             self.console.line("Dirección de escucha", f"{self.host}:{self.port}")
             self.console.line("Frecuencia de reporte", f"cada {self.report_interval_s:g} s")
-            self.console.line("Canal de audio PDS1", "USB-serial independiente")
+            self.console.line("Canal de audio", "USB-serial independiente")
             self.console.line("Inicio de sesión", datetime.now().astimezone().isoformat(timespec="seconds"))
         logger.info("Receptor UDP escuchando en %s:%d", self.host, self.port)
 
@@ -306,13 +358,46 @@ class UDPLogReceiver:
         try:
             payload = json.loads(message)
         except (json.JSONDecodeError, TypeError):
-            pass
+            with self._lock:
+                self._decode_errors += 1
+            self._maybe_report()
+            return
 
-        # La secuencia serial se lee ANTES de tomar el lock propio (evita
-        # bloqueos cruzados) y lo más cerca posible de la llegada del JSON.
+        if not isinstance(payload, dict):
+            with self._lock:
+                self._structure_errors += 1
+            self._maybe_report()
+            return
+
+        # Detectar telemetría final antes de tomar el lock de secuencia.
+        is_final = self._is_final_message(payload)
+        session_id = payload.get("session_id")
+        incoming_session_id = self._normalize_session_id(session_id)
+        rejected_session = False
+        with self._lock:
+            expected_session_id = self.expected_session_id
+            if expected_session_id is not None:
+                if incoming_session_id is None:
+                    self._rejected_missing_session += 1
+                    self._message_types["rejected_missing_session"] += 1
+                    rejected_session = True
+                elif incoming_session_id != expected_session_id:
+                    self._rejected_session_mismatch += 1
+                    if is_final:
+                        self._rejected_final_other_session += 1
+                    self._message_types["rejected_other_session"] += 1
+                    rejected_session = True
+        if rejected_session:
+            logger.warning(
+                "Telemetría UDP de sesión no válida descartada: recibido=%s esperado=%s",
+                incoming_session_id or "N/D", expected_session_id,
+            )
+            self._maybe_report()
+            return
+
         serial_sequence: Optional[int] = None
         if (
-            isinstance(payload, dict)
+            not is_final
             and self.sequence_provider is not None
             and self._blocks_value(payload) is not None
         ):
@@ -324,17 +409,48 @@ class UDPLogReceiver:
         with self._lock:
             self._last_message = message
             self._last_payload = payload
-            if isinstance(payload, dict):
-                self._valid_json_messages += 1
-                msg_type = str(payload.get("type", payload.get("event", "json")))
+            self._valid_json_messages += 1
+
+            if is_final:
+                self._handle_final_snapshot_locked(payload, session_id, now)
+            else:
+                msg_type = str(
+                    payload.get("event_type")
+                    or payload.get("type")
+                    or payload.get("event")
+                    or "periodic"
+                )
                 self._message_types[msg_type] += 1
                 self._collect_numeric(payload)
                 self._track_diag_locked(payload, now, serial_sequence)
-            else:
-                self._message_types["texto"] += 1
 
-        # No se imprime cada datagrama: se consolida la salida cada 4 s.
         self._maybe_report()
+
+    def _is_final_message(self, payload: dict[str, Any]) -> bool:
+        """Reconoce mensajes de cierre final del firmware."""
+        event_type = str(payload.get("event_type", "")).lower()
+        if event_type in ("final", "session_end", "shutdown"):
+            return True
+        if payload.get("final_snapshot") is True:
+            return True
+        if payload.get("is_final") is True:
+            return True
+        return False
+
+    def _handle_final_snapshot_locked(
+        self, payload: dict[str, Any], session_id: Any, now: float
+    ) -> None:
+        """Registra un snapshot final si pertenece a la sesión activa."""
+        sid = self._normalize_session_id(session_id)
+        self._final_snapshot_received = True
+        self._final_snapshot_at = now
+        self._final_snapshot_payload = dict(payload)
+        self._final_snapshot_session_id = sid
+        self._message_types["final"] += 1
+        self._collect_numeric(payload)
+        # El snapshot final es un evento de cierre; no es un informe periódico
+        # y no debe inflar el ratio de recepción de diagnósticos.
+        logger.info("Snapshot final de telemetría UDP confirmado (session_id=%s)", sid)
 
     @staticmethod
     def _blocks_value(payload: dict[str, Any]) -> Optional[int]:
@@ -348,11 +464,7 @@ class UDPLogReceiver:
     def _track_diag_locked(
         self, payload: dict[str, Any], now: float, serial_sequence: Optional[int]
     ) -> None:
-        """Mensajes esperados/perdidos y consistencia con la secuencia serial.
-
-        El firmware envía un JSON cada diag_period_blocks bloques, por lo que
-        Δblocks_processed / diag_period_blocks = mensajes transcurridos.
-        """
+        """Mensajes esperados/perdidos y consistencia con la secuencia serial."""
         blocks = self._blocks_value(payload)
         if blocks is None:
             return
@@ -365,7 +477,7 @@ class UDPLogReceiver:
             elapsed_msgs = max(1, round((blocks - self._last_blocks) / self.diag_period_blocks))
             expected, lost = elapsed_msgs, elapsed_msgs - 1
         else:
-            # El contador retrocede: el ESP32 se reinició; no se estima pérdida.
+            # Contador retrocede: posible reinicio del ESP32.
             self._diag_counter_resets += 1
             expected, lost = 1, 0
 
@@ -377,7 +489,6 @@ class UDPLogReceiver:
         self._last_diag_at = now
 
         if serial_sequence is not None:
-            # blocks_processed == última secuencia generada + 1 en el ESP32.
             diff = blocks - (int(serial_sequence) + 1)
             self._seq_checked += 1
             self._seq_last_diff = diff
@@ -401,6 +512,9 @@ class UDPLogReceiver:
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 continue
             if not math.isfinite(float(value)):
+                # El llamador procesa el payload bajo self._lock. Re-adquirir
+                # Lock aquí produciría un deadlock con NaN/Infinity.
+                self._numeric_errors += 1
                 continue
 
             number = float(value)
@@ -409,24 +523,22 @@ class UDPLogReceiver:
             self._field_min[full_key] = min(self._field_min.get(full_key, number), number)
             self._field_max[full_key] = max(self._field_max.get(full_key, number), number)
 
-            # Contadores acumulativos: mostrar valor final e incrementos, nunca media.
             if full_key in CUMULATIVE_COUNTER_FIELDS:
                 previous = self._counter_previous.get(full_key)
                 if previous is not None:
                     if number >= previous:
                         delta = number - previous
                     else:
-                        # Un contador descendente indica reinicio/reset del emisor.
                         delta = number
                         self._counter_resets[full_key] += 1
                     self._counter_deltas[full_key] = self._counter_deltas.get(full_key, 0.0) + delta
+                    self._counter_window_deltas[full_key] = self._counter_window_deltas.get(full_key, 0.0) + delta
                 else:
-                    # No se conoce el valor anterior al primer datagrama observado.
                     self._counter_deltas.setdefault(full_key, 0.0)
+                    self._counter_window_deltas.setdefault(full_key, 0.0)
                 self._counter_previous[full_key] = number
                 continue
 
-            # Solo las mediciones instantáneas tienen media temporal de reportes.
             if full_key in INSTANT_MEASUREMENT_FIELDS:
                 self._measurement_sum[full_key] = self._measurement_sum.get(full_key, 0.0) + number
                 self._measurement_count[full_key] += 1
@@ -451,7 +563,6 @@ class UDPLogReceiver:
             stats = self._statistics_locked(now)
             latest = self._last_message
             sender = self._last_sender
-            last_payload = self._last_payload
 
         with self._report_lock:
             self.console.heading(
@@ -462,6 +573,8 @@ class UDPLogReceiver:
             self.console.line("Mensajes JSON válidos", stats["valid_json_messages"])
             self.console.line("Errores de decodificación", stats["decode_errors"],
                               self.console.RED if stats["decode_errors"] else self.console.GREEN)
+            self.console.line("Errores de estructura", stats.get("structure_errors", 0),
+                              self.console.YELLOW if stats.get("structure_errors") else self.console.GREEN)
             self.console.line("Mensajes sobredimensionados", stats["oversize_messages"],
                               self.console.YELLOW if stats["oversize_messages"] else self.console.GREEN)
             self.console.line("Errores de socket", stats["socket_errors"],
@@ -469,33 +582,13 @@ class UDPLogReceiver:
             self.console.line("Último emisor", sender or "sin mensajes", self.console.DIM)
             age = stats["seconds_since_last_message"]
             self.console.line("Tiempo desde último mensaje", f"{age:.1f} s" if age is not None else "N/D")
+            final_status = "CONFIRMADO" if stats["final_snapshot_received"] else "pendiente"
+            self.console.line("Snapshot final", final_status,
+                              self.console.GREEN if stats["final_snapshot_received"] else self.console.YELLOW)
             if stats["message_types"]:
                 self.console.line("Tipos de mensaje", ", ".join(
                     f"{key}={value}" for key, value in sorted(stats["message_types"].items())
                 ))
-            if stats["numeric_last_values"]:
-                print(self.console.paint("  Campos por semántica:", self.console.MAGENTA))
-                for key in sorted(stats["numeric_last_values"]):
-                    value = stats["numeric_last_values"][key]
-                    if key in CUMULATIVE_COUNTER_FIELDS:
-                        delta = stats["counter_deltas"].get(key, 0)
-                        resets = stats["counter_resets"].get(key, 0)
-                        self.console.line(key, f"total={value}, incremento_observado={delta:g}, resets={resets}")
-                    elif key in CUMULATIVE_TIME_FIELDS:
-                        self.console.line(key, f"último={value} (tiempo acumulado; no se promedia)")
-                    elif key in CUMULATIVE_MAX_FIELDS:
-                        self.console.line(key, f"máximo_acumulado_reportado={value} (no se promedia)")
-                    elif key in RUNNING_AVERAGE_FIELDS:
-                        self.console.line(key, f"última_media_acumulada={value} (no se promedian medias)")
-                    elif key in INSTANT_MEASUREMENT_FIELDS:
-                        avg = stats["measurement_avg"].get(key)
-                        low = stats["measurement_min"].get(key)
-                        high = stats["measurement_max"].get(key)
-                        self.console.line(key, f"último={value}, media_reportes={avg:.4g}, min={low:.4g}, max={high:.4g}")
-                    elif key in CONFIGURATION_FIELDS:
-                        self.console.line(key, f"último={value}, min={stats['field_min'][key]:g}, max={stats['field_max'][key]:g}")
-                    else:
-                        self.console.line(key, f"último={value}")
             if self.show_payload and latest:
                 compact = latest.replace("\n", " ").strip()
                 if len(compact) > 240:
@@ -518,6 +611,10 @@ class UDPLogReceiver:
             key: self._measurement_sum[key] / count
             for key, count in self._measurement_count.items() if count
         }
+        silence = (
+            round(now - self._last_message_at, 3)
+            if self._last_message_at is not None else None
+        )
         return {
             "host": self.host,
             "port": self.port,
@@ -526,6 +623,8 @@ class UDPLogReceiver:
             "packets_received": self._packets_received,
             "bytes_received": self._bytes_received,
             "decode_errors": self._decode_errors,
+            "structure_errors": self._structure_errors,
+            "numeric_errors": self._numeric_errors,
             "oversize_messages": self._oversize_messages,
             "socket_errors": self._socket_errors,
             "valid_json_messages": self._valid_json_messages,
@@ -534,7 +633,6 @@ class UDPLogReceiver:
             "last_message": self._last_message,
             "last_values": dict(self._last_values),
             "numeric_last_values": dict(self._last_values),
-            # Compatibilidad: numeric_avg ahora contiene solo medias de mediciones instantáneas.
             "numeric_avg": measurement_avg,
             "measurement_avg": measurement_avg,
             "measurement_min": dict(self._measurement_min),
@@ -545,10 +643,7 @@ class UDPLogReceiver:
             "field_min": dict(self._field_min),
             "field_max": dict(self._field_max),
             "field_count": dict(self._field_count),
-            "seconds_since_last_message": (
-                round(now - self._last_message_at, 3)
-                if self._last_message_at is not None else None
-            ),
+            "seconds_since_last_message": silence,
             "diag_messages_received": self._diag_received,
             "diag_messages_expected": self._diag_expected,
             "diag_messages_lost_estimated": self._diag_lost_estimated,
@@ -564,6 +659,21 @@ class UDPLogReceiver:
                 "violations": self._seq_violations,
                 "tolerance_frames": self.consistency_tolerance_frames,
             },
+            # Nuevos campos de cierre
+            "final_snapshot_received": self._final_snapshot_received,
+            "final_snapshot_at": self._final_snapshot_at,
+            "final_snapshot_session_id": self._final_snapshot_session_id,
+            "final_snapshot_payload": (
+                dict(self._final_snapshot_payload)
+                if self._final_snapshot_payload is not None else None
+            ),
+            "rejected_final_other_session": self._rejected_final_other_session,
+            "rejected_session_mismatch": self._rejected_session_mismatch,
+            "rejected_missing_session": self._rejected_missing_session,
+            "expected_session_id": self.expected_session_id,
+            "telemetry_stale": bool(
+                silence is not None and silence > self.stale_factor * self.diag_period_s
+            ),
         }
 
     def statistics(self) -> dict[str, Any]:
@@ -607,18 +717,36 @@ class UDPLogReceiver:
                 ),
                 "rssi_dbm": self._last_values.get("wifi_rssi_dbm"),
                 "last_values": dict(self._last_values),
+                "counter_window_deltas": dict(self._counter_window_deltas),
                 "total_received": self._diag_received,
                 "total_expected": self._diag_expected,
                 "total_lost_estimated": self._diag_lost_estimated,
                 "socket_errors": self._socket_errors,
+                "final_snapshot_received": self._final_snapshot_received,
             }
             self._reset_diag_window_locked()
             self._diag_window_started_at = now
         return snapshot
 
+    def wait_for_final_snapshot(self, timeout: float = 6.0) -> bool:
+        """Espera hasta timeout segundos la llegada de un snapshot final.
+
+        Returns True si se recibió, False si expiró el timeout.
+        """
+        if timeout <= 0:
+            return self._final_snapshot_received
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._lock:
+                if self._final_snapshot_received:
+                    return True
+            time.sleep(0.05)
+        with self._lock:
+            return self._final_snapshot_received
+
     def print_final_summary(self) -> dict[str, Any]:
         stats = self.statistics()
-        self.console.heading("PDS-TR | RESUMEN FINAL DE SESIÓN")
+        self.console.heading("PDS-TR | RESUMEN FINAL DE SESIÓN UDP")
         self.console.line("Tiempo total activo", self._format_duration(stats["elapsed_s"]))
         self.console.line("Dirección de escucha", f"{stats['host']}:{stats['port']}")
         self.console.line("Datagramas recibidos", stats["packets_received"])
@@ -626,42 +754,42 @@ class UDPLogReceiver:
         self.console.line("Mensajes JSON válidos", stats["valid_json_messages"])
         self.console.line("Errores de decodificación", stats["decode_errors"],
                           self.console.RED if stats["decode_errors"] else self.console.GREEN)
+        self.console.line("Errores de estructura", stats.get("structure_errors", 0),
+                          self.console.YELLOW if stats.get("structure_errors") else self.console.GREEN)
         self.console.line("Mensajes sobredimensionados", stats["oversize_messages"],
                           self.console.YELLOW if stats["oversize_messages"] else self.console.GREEN)
         self.console.line("Errores de socket", stats["socket_errors"],
                           self.console.RED if stats["socket_errors"] else self.console.GREEN)
+        final_ok = stats.get("final_snapshot_received", False)
+        self.console.line(
+            "Snapshot final",
+            "CONFIRMADO" if final_ok else "NO RECIBIDO",
+            self.console.GREEN if final_ok else self.console.YELLOW,
+        )
+        if stats.get("rejected_final_other_session"):
+            self.console.line(
+                "Finales de otra sesión",
+                stats["rejected_final_other_session"],
+                self.console.YELLOW,
+            )
         self.console.line("Último emisor", stats["last_sender"] or "sin mensajes")
         self.console.line("Último mensaje recibido", stats["last_message"] or "ninguno", self.console.BLUE)
-        if stats["numeric_last_values"]:
-            print(self.console.paint("  Resumen de métricas clasificadas:", self.console.MAGENTA))
-            for key in sorted(stats["numeric_last_values"]):
-                value = stats["numeric_last_values"][key]
-                n = stats["field_count"].get(key, 0)
-                if key in CUMULATIVE_COUNTER_FIELDS:
-                    delta = stats["counter_deltas"].get(key, 0)
-                    resets = stats["counter_resets"].get(key, 0)
-                    self.console.line(key, f"total_final={value}, incremento_observado={delta:g}, muestras={n}, resets={resets}")
-                elif key in CUMULATIVE_TIME_FIELDS:
-                    self.console.line(key, f"último={value} (acumulado; no se promedia), muestras={n}")
-                elif key in CUMULATIVE_MAX_FIELDS:
-                    self.console.line(key, f"máximo_acumulado_final={value}, muestras={n}")
-                elif key in RUNNING_AVERAGE_FIELDS:
-                    self.console.line(key, f"última_media_acumulada={value}, muestras={n}; no se promediaron medias")
-                elif key in INSTANT_MEASUREMENT_FIELDS:
-                    avg = stats["measurement_avg"].get(key)
-                    low = stats["measurement_min"].get(key)
-                    high = stats["measurement_max"].get(key)
-                    self.console.line(key, f"último={value}, media_reportes={avg:.4g}, min={low:.4g}, max={high:.4g}, n={stats['measurement_count'].get(key, 0)}")
-                elif key in CONFIGURATION_FIELDS:
-                    self.console.line(key, f"último={value}, min={stats['field_min'][key]:g}, max={stats['field_max'][key]:g}, muestras={n}")
-                else:
-                    self.console.line(key, f"último={value}, muestras={n}")
-        self.console.line("Evaluación técnica", "requiere analizar los datos y la prueba auditiva",
-                          self.console.YELLOW)
-        self.console.heading("FIN DE LA SESIÓN PDS-TR")
+        self.console.heading("FIN DE LA SESIÓN PDS-TR UDP")
         return stats
 
-    def stop(self) -> None:
+    def stop(self, wait_final: bool = False, final_timeout: float = 0.0) -> None:
+        """Detiene el receptor.
+
+        Si wait_final=True y final_timeout>0, espera primero un snapshot final
+        antes de cerrar el socket (útil en el cierre ordenado de la aplicación).
+        """
+        if wait_final and final_timeout > 0 and not self._final_snapshot_received:
+            logger.info(
+                "Esperando snapshot final UDP hasta %.1f s antes de detener el receptor",
+                final_timeout,
+            )
+            self.wait_for_final_snapshot(timeout=final_timeout)
+
         self._stop_event.set()
         sock = self._socket
         self._socket = None
