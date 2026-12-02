@@ -21,6 +21,7 @@ class FilterComparisonSummary:
     reason: Optional[str]
     frames: int
     samples: int
+    warmup_frames: int
     sequence_gaps: int
     rmse: Optional[float]
     mae: Optional[float]
@@ -36,9 +37,17 @@ class FirmwareFilterComparator:
     Butterworth se reinicia al cambiar de modo, igual que en el ESP32.
     """
 
-    def __init__(self, sample_rate: int = 16_000) -> None:
+    def __init__(
+        self, sample_rate: int = 16_000, warmup_blocks: int = 20
+    ) -> None:
+        if isinstance(warmup_blocks, bool) or not isinstance(warmup_blocks, int):
+            raise TypeError("warmup_blocks debe ser int")
+        if warmup_blocks < 0:
+            raise ValueError("warmup_blocks debe ser >= 0")
         self._dc_blocker = DCBlocker()
         self._butterworth = ButterworthLowPass(sample_rate=sample_rate)
+        self._warmup_remaining = warmup_blocks
+        self._warmup_frames = 0
         self._last_sequence: Optional[int] = None
         self._last_mode: Optional[int] = None
         self._invalid_reason: Optional[str] = None
@@ -97,6 +106,12 @@ class FirmwareFilterComparator:
             self._last_mode = frame.mode
 
         dc_output = self._dc_blocker.process(to_normalized(frame.input_samples))
+        in_warmup = self._warmup_remaining > 0
+        if in_warmup:
+            self._warmup_remaining -= 1
+            self._warmup_frames += 1
+        if in_warmup:
+            return
         if frame.mode != MODE_GRAVES:
             return
         if frame.filtered_samples is None:
@@ -136,7 +151,8 @@ class FirmwareFilterComparator:
         if not comparable:
             return FilterComparisonSummary(
                 False, reason, self._frames, self._samples,
-                self._sequence_gaps, None, None, None, None,
+                self._warmup_frames, self._sequence_gaps,
+                None, None, None, None,
             )
 
         count = float(self._samples)
@@ -153,6 +169,7 @@ class FirmwareFilterComparator:
             None,
             self._frames,
             self._samples,
+            self._warmup_frames,
             self._sequence_gaps,
             math.sqrt(self._sum_sq_error / count),
             self._sum_abs_error / count,
@@ -167,6 +184,7 @@ def format_filter_comparison(summary: FilterComparisonSummary) -> str:
         "Comparación de filtro PC vs ESP32 (GRAVES)",
         f"  Estado                         : {'VÁLIDA' if summary.comparable else 'NO VÁLIDA'}",
         f"  Frames / muestras comparados   : {summary.frames}/{summary.samples}",
+        f"  Frames omitidos como warm-up  : {summary.warmup_frames}",
         f"  Huecos de secuencia            : {summary.sequence_gaps}",
     ]
     if summary.comparable:

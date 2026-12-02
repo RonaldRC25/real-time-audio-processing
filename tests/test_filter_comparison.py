@@ -59,7 +59,7 @@ def _input_block(offset):
 
 def test_comparison_matches_quantized_pc_reference_across_modes():
     model = FirmwareModel()
-    comparator = FirmwareFilterComparator()
+    comparator = FirmwareFilterComparator(warmup_blocks=0)
     frames = [
         model.frame(100, MODE_ORIGINAL, _input_block(0)),
         model.frame(101, MODE_ORIGINAL, _input_block(BLOCK_SAMPLES)),
@@ -82,7 +82,7 @@ def test_comparison_matches_quantized_pc_reference_across_modes():
 
 def test_sequence_gap_invalidates_comparison_metrics():
     model = FirmwareModel()
-    comparator = FirmwareFilterComparator()
+    comparator = FirmwareFilterComparator(warmup_blocks=0)
     first = model.frame(7, MODE_GRAVES, _input_block(0))
     after_gap = model.frame(9, MODE_GRAVES, _input_block(2 * BLOCK_SAMPLES))
 
@@ -96,9 +96,35 @@ def test_sequence_gap_invalidates_comparison_metrics():
     assert summary.rmse is None
 
 
-def test_unconfirmed_serial_close_invalidates_comparison():
+def test_default_warmup_counts_original_frames_before_comparison():
     model = FirmwareModel()
     comparator = FirmwareFilterComparator()
+    frames = [
+        model.frame(50 + index, MODE_ORIGINAL, _input_block(index * BLOCK_SAMPLES))
+        for index in range(20)
+    ]
+    frames.append(
+        model.frame(
+            70,
+            MODE_GRAVES,
+            _input_block(20 * BLOCK_SAMPLES),
+        )
+    )
+
+    for frame in frames:
+        comparator.process_frame(frame, initial_sequence=50)
+
+    summary = comparator.summary(stream_complete=True)
+
+    assert summary.comparable
+    assert summary.warmup_frames == 20
+    assert summary.frames == 1
+    assert summary.rmse == 0
+
+
+def test_unconfirmed_serial_close_invalidates_comparison():
+    model = FirmwareModel()
+    comparator = FirmwareFilterComparator(warmup_blocks=0)
     frame = model.frame(3, MODE_GRAVES, _input_block(0))
     comparator.process_frame(frame, initial_sequence=3)
 
