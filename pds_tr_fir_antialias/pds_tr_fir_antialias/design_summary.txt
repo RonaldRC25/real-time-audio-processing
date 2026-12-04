@@ -1,0 +1,17 @@
+PDS-TR — Diseño FIR antialias (simulación)
+Frecuencia de muestreo entrada: 32000 Hz
+Frecuencia de salida: 16000 Hz
+Factor de decimación: 2
+Banda de paso: 0 a 6500 Hz
+Banda de rechazo: desde 8000 Hz
+Atenuación objetivo: 60 dB
+Coeficientes: 81
+Orden: 80
+Beta Kaiser calculado: 5.653260
+Frecuencia central de diseño: 7250.0 Hz
+Magnitud mínima en banda de paso: -0.005494 dB
+Magnitud máxima en banda de paso: 0.010199 dB
+Magnitud máxima en banda de rechazo: -60.248025 dB
+Retardo de grupo teórico: 1.250000 ms
+Estado: criterios numéricos de simulación satisfechos.
+Nota: no implica validación de hardware.
