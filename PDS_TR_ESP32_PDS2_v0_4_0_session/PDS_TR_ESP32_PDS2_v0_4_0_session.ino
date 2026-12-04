@@ -55,9 +55,9 @@
 #define START_WITH_BASS   1
 
 // Wi-Fi: dejar vacíos en código distribuido. Rellenar SOLO en copia local.
-#define DIAG_WIFI_SSID       "RUSMILIA"
-#define DIAG_WIFI_PASSWORD   "08071105"
-#define DIAG_PC_IP           "192.168.1.4"
+#define DIAG_WIFI_SSID       ""
+#define DIAG_WIFI_PASSWORD   ""
+#define DIAG_PC_IP           ""
 #define DIAG_UDP_PORT        5001
 #define DIAG_REPORT_MS       4000
 #define DIAG_WIFI_TIMEOUT_MS 12000
