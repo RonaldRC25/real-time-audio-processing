@@ -1,201 +1,202 @@
-# PDS-TR Firmware v0.4.0 — Sesión sincronizada (SDD-PDSTR-FW-004)
+# PDS-TR Firmware v0.4.0 — Synchronized Sessions (SDD-PDSTR-FW-004)
 
-**Fecha:** 26-11-2026  
-**Base:** v0.3.1  
-**Estado:** Firmware v0.4.0 e integración PDS2/PDC2 en PC implementados;
-validación con ESP32 físico pendiente.
-
----
-
-## Seguridad
-
-Las macros de red quedan vacías en el repositorio. Rellena SSID, clave e IP
-solo en tu copia local antes de flashear y no publiques secretos.
+**Date:** 2026-11-26
+**Base version:** v0.3.1
+**Status:** Firmware v0.4.0 and PC-side PDS2/PDC2 integration are implemented.
+Repeatable hardware validation with a physical ESP32 is still pending.
 
 ---
 
-## Contenido del paquete
+## Security
+
+Network macros are empty in the repository. Set the SSID, password, and IP
+only in your local copy before flashing. Do not publish secrets.
+
+---
+
+## Package contents
 
 ```text
 PDS_TR_ESP32_PDS2_v0_4_0_session/
 ├── PDS_TR_ESP32_PDS2_v0_4_0_session.ino
 └── fir_bass_filter.h
 
-PC_Python/protocol/control.py # parser, validadores y comandos PDC2
+PC_Python/protocol/control.py # PDC2 parser, validators, and commands
 
-README_v0_4_0.md
+FIRMWARE.md
 ```
 
 ---
 
-## Qué implementa el firmware (SDD §4–§8)
+## Firmware implementation (SDD §4–§8)
 
-### Máquina de estados
-| Estado | Comportamiento |
+### State machine
+| State | Behavior |
 |---|---|
-| **IDLE** | Espera START. No transmite audio de sesión. |
-| **READY** | Tras START; responde `READY\n`. Espera SYNC_ACK. |
-| **SYNCED** | Sesión activa: adquiere, procesa y encola PDS2. |
-| **STOPPING** | Adquisición deshabilitada; drena cola; END_STREAM → snapshot → FINAL_ACK. |
-| **FINALIZED** | Cierre completado; espera nuevo START. |
+| **IDLE** | Waits for START. Does not transmit session audio. |
+| **READY** | Responds `READY\n` after START and waits for SYNC_ACK. |
+| **SYNCED** | Session is active: acquires, processes, and queues PDS2 audio. |
+| **STOPPING** | Acquisition is disabled; drains the queue; sends END_STREAM → snapshot → FINAL_ACK. |
+| **FINALIZED** | Shutdown is complete; waits for a new START. |
 
-### Handshake de inicio (SDD §4.2)
+### Startup handshake (SDD §4.2)
 ```text
 PC  --START\n---->  ESP32
 PC  <---READY\n---  ESP32
 PC  --SYNC_ACK\n--> ESP32
-                    (nuevo session_id + reset contadores de sesión)
+                    (new session_id + reset session counters)
 PC  <---PDC2 SYNC_OK---  ESP32
-                    (primera trama PDS2 solo después de SYNC_OK)
+                    (first PDS2 frame is sent only after SYNC_OK)
 ```
 
-### Cierre (SDD §7)
+### Shutdown (SDD §7)
 ```text
 PC  --STOP\n / x--> ESP32
-                    (estado STOPPING; deja de encolar PDS2)
-                    (marcador de drenaje en la misma cola)
+                    (enters STOPPING; stops queuing PDS2)
+                    (drain marker is placed in the same queue)
 PC  <---PDC2 END_STREAM---
-PC  <---UDP final (si Wi-Fi)---
+PC  <---final UDP snapshot (if Wi-Fi is enabled)---
 PC  <---PDC2 FINAL_ACK---
 ```
 
-### Protocolo PDC2 (SDD §5)
-- Magic `PDC2`, cabecera 20 B, payload variable, CRC-32/IEEE LE.
-- Tipos: `0x01 SYNC_OK`, `0x02 END_STREAM`, `0x03 FINAL_ACK`.
-- Session ID de 8 bytes en cada trama de control.
-- **No** se busca texto de ACK dentro del audio.
+### PDC2 protocol (SDD §5)
+- `PDC2` magic, 20-byte header, variable payload, CRC-32/IEEE little-endian.
+- Types: `0x01 SYNC_OK`, `0x02 END_STREAM`, `0x03 FINAL_ACK`.
+- Each control frame includes an 8-byte session ID.
+- ACK text is **not** searched for inside the audio stream.
 
-### Estadísticas (SDD §6)
-- **Sesión:** se reinician al aceptar `SYNC_ACK` (protegido con critical section).
-- **Acumulativas (life_*):** no se reinician con START/SYNC/STOP.
-- Telemetría UDP reporta contadores de **sesión** + `session_id` + `final_snapshot`.
+### Statistics (SDD §6)
+- **Session counters:** reset when `SYNC_ACK` is accepted (protected by a critical section).
+- **Lifetime counters (`life_*`):** are not reset by START/SYNC/STOP.
+- UDP telemetry reports **session** counters, `session_id`, and `final_snapshot`.
 
-### Conservado (fuera de alcance SDD §1.3)
-- Fs 16 kHz, bloque 160, PCM S24LE, PDS2 v1, CRC-32, I2S, filtro, limitador.
+### Preserved behavior (outside the scope of SDD §1.3)
+- 16 kHz sample rate, 160-sample blocks, S24LE PCM, PDS2 v1, CRC-32, I2S, filter, and limiter.
 
 ---
 
-## Flashear
+## Flashing the firmware
 
-1. Abrir carpeta `PDS_TR_ESP32_PDS2_v0_4_0_session` en Arduino IDE.
-2. Core ESP32 ≥ 3.0, placa ESP32 Dev Module.
-3. (Opcional) Rellenar Wi-Fi solo en local:
+1. Open the `PDS_TR_ESP32_PDS2_v0_4_0_session` folder in the Arduino IDE.
+2. Select ESP32 core 3.0 or later and the ESP32 Dev Module board.
+3. Optionally, set Wi-Fi values in your local copy only:
    ```cpp
-   #define DIAG_WIFI_SSID       "tu_ssid"
-   #define DIAG_WIFI_PASSWORD   "tu_clave"
+   #define DIAG_WIFI_SSID       "your_ssid"
+   #define DIAG_WIFI_PASSWORD   "your_password"
    #define DIAG_PC_IP           "x.x.x.x"
    ```
-4. Compilar y subir.
-5. **No** abrir Monitor Serie a 115200 con stream PDS2 activo (1 500 000 baud, binario).
+4. Compile and upload the firmware.
+5. **Do not** open the Serial Monitor at 115200 baud while the binary PDS2 stream is active (1,500,000 baud).
 
 ---
 
-## Integración PC-Python
+## PC-Python integration
 
-`protocol/control.py` proporciona la validación compartida de cabecera, CRC,
-SYNC_OK, END_STREAM y FINAL_ACK. `network/pds2_serial_receiver.py`
-demultiplexa el flujo PDS2/PDC2; `SerialSession` ejecuta el handshake y el
-cierre ordenado. La implementación está cubierta por pruebas automatizadas,
-pero no se ha probado con un ESP32 físico.
+`protocol/control.py` provides shared validation for headers, CRC, SYNC_OK,
+END_STREAM, and FINAL_ACK. `network/pds2_serial_receiver.py` demultiplexes the
+PDS2/PDC2 stream; `SerialSession` performs the handshake and controlled
+shutdown. The implementation is covered by automated tests, but repeatable
+hardware validation with a physical ESP32 is pending.
 
-### Comportamiento validado en el cliente
+### Client behavior
 
-| Archivo | Cambio |
+| File | Behavior |
 |---|---|
-| `network/pds2_serial_receiver.py` | Demultiplexa PDS2/PDC2 y valida los campos y CRC usando el parser compartido. |
-| `network/serial_session.py` | Ejecuta START → READY → SYNC_ACK → SYNC_OK y STOP → END_STREAM → FINAL_ACK. |
-| `application.py` | Mantiene el consumidor hasta detener serial/UDP y procesa los bloques completos recibidos. |
-| `processing/filter_comparison.py` | Con `--compare-filter`, calcula en PC DC blocker + Butterworth y compara contra GRAVES por frame/secuencia. |
-| `network/udp_log_receiver.py` | Correlaciona la telemetría final por `session_id`. |
-| `utils/session_report.py` | Rechaza cierre normal con END_STREAM inconsistente, `drain_status` fallido o ACK inválido. |
+| `network/pds2_serial_receiver.py` | Demultiplexes PDS2/PDC2 and validates fields and CRC using the shared parser. |
+| `network/serial_session.py` | Runs START → READY → SYNC_ACK → SYNC_OK and STOP → END_STREAM → FINAL_ACK. |
+| `application.py` | Keeps the consumer active until serial/UDP shutdown and processes complete buffered blocks. |
+| `processing/filter_comparison.py` | With `--compare-filter`, runs a DC blocker and Butterworth filter on the PC and compares results with GRAVES by frame/sequence. |
+| `network/udp_log_receiver.py` | Correlates final telemetry by `session_id`. |
+| `utils/session_report.py` | Rejects a normal shutdown when END_STREAM is inconsistent, `drain_status` fails, or the ACK is invalid. |
 
-`FINAL_ACK` solo es exitoso con `drain_status == 0`, END_STREAM coherente
-con la secuencia/conteo serial y contadores END_STREAM/FINAL_ACK concordantes.
-Un snapshot UDP recibido sin confirmación serial se informa como cierre no
-verificado. No hay una opción `--sync`: el handshake es obligatorio para el
-firmware v0.4.0.
+`FINAL_ACK` is successful only when `drain_status == 0`, END_STREAM agrees
+with the serial sequence/frame count, and END_STREAM/FINAL_ACK counters match.
+A UDP snapshot without serial confirmation is reported as an unverified
+shutdown. There is no `--sync` option: the handshake is mandatory for firmware
+v0.4.0.
 
-### Secuencia ejecutada por `SerialSession`
+### Sequence managed by `SerialSession`
 
 ```python
-# Flujo de control resumido
+# Simplified control flow
 receiver.start()
 serial_session.initialize_pds2()  # START/READY/SYNC_ACK/SYNC_OK
-# ... sesión y recepción PDS2 ...
+# ... session and PDS2 reception ...
 serial_session.request_controlled_stop()  # x
-# El receptor valida END_STREAM y FINAL_ACK; aplicación detiene serial/UDP,
-# después permite consumir los bloques completos que queden en RingBuffers.
+# The receiver validates END_STREAM and FINAL_ACK. The application stops
+# serial/UDP, then allows the consumer to process complete blocks remaining
+# in the RingBuffers.
 ```
 
 ---
 
-## Criterios de aceptación (SDD §11) — firmware
+## Firmware acceptance criteria (SDD §11)
 
-| ID | Criterio | Firmware |
+| ID | Criterion | Firmware status |
 |---|---|---|
-| TC-01 | START/READY/SYNC_ACK/SYNC_OK | Implementado |
-| TC-02 | No audio antes de SYNC_OK | Implementado (`session_state == SYNCED`) |
-| TC-03 | Contadores de sesión en cero tras sync | Implementado |
-| TC-04 | Segunda sesión reinicia sin reboot | Implementado (nuevo START→SYNC) |
-| TC-05 | Contadores life_* conservados | Implementado |
-| TC-06 | PDS2 formato/CRC intactos | Sí |
-| TC-07 | PDC2 sin buscar ACK en audio | Sí |
-| TC-08 | END_STREAM tras audio pendiente | Marcador de drenaje en cola |
-| TC-09 | FINAL_ACK con session_id | Sí |
-| TC-12 | Timeout → drain_status=1 | Sí |
-| TC-13 | Snapshot UDP final | Sí (si Wi-Fi) |
-| TC-15 | Comandos inválidos no bloquean | Sí |
+| TC-01 | START/READY/SYNC_ACK/SYNC_OK | Implemented |
+| TC-02 | No audio before SYNC_OK | Implemented (`session_state == SYNCED`) |
+| TC-03 | Session counters reset after sync | Implemented |
+| TC-04 | A new session starts without reboot | Implemented (new START→SYNC) |
+| TC-05 | Lifetime `life_*` counters are preserved | Implemented |
+| TC-06 | PDS2 format/CRC remain unchanged | Yes |
+| TC-07 | PDC2 does not search for ACK text in audio | Yes |
+| TC-08 | END_STREAM follows pending audio | Queue drain marker |
+| TC-09 | FINAL_ACK includes `session_id` | Yes |
+| TC-12 | Timeout sets `drain_status=1` | Yes |
+| TC-13 | Final UDP snapshot | Yes (when Wi-Fi is enabled) |
+| TC-15 | Invalid commands do not block processing | Yes |
 
-La opción de comparación es diagnóstica, opcional y no modifica la salida
-PDS2 normal. Descarta los primeros 20 frames para mitigar el estado DC previo
-al handshake; secuencia con huecos o cierre serial inválido anula el resultado.
+Filter comparison is optional and diagnostic; it does not modify the normal
+PDS2 output. It skips the first 20 frames to mitigate the DC state before the
+handshake. Sequence gaps or an invalid serial shutdown invalidate the
+comparison result.
 
-La suite Python completa registra 82 pruebas aprobadas.
-La validación física repetible con el ESP32 debe ampliarse con sesiones
-prolongadas y suficientes repeticiones estadísticas.
-
----
-
-## Observación experimental de tramas con CRC inválido
-
-En sesiones reales prolongadas, superiores a 10 minutos, se han registrado
-tramas con datos alterados y CRC no coincidente, con una cantidad mínima de
-aproximadamente 1.5 tramas en promedio. Las métricas registradas por el
-sistema permanecieron consistentes y la interfaz mostró una reproducción
-fluida.
-
-Estas tramas no deben interpretarse automáticamente como tramas perdidas:
-el receptor las rechaza al fallar la validación CRC. Su rechazo no implica
-necesariamente un hueco de secuencia ni produjo una interrupción visible en
-la reproducción ni en las ventanas temporales o espectrales.
-
-Para documentar una validación reproducible conviene conservar, por cada
-sesión:
-
-- duración total;
-- número de tramas recibidas;
-- número de tramas con CRC inválido;
-- número de huecos de secuencia reales;
-- errores de cabecera;
-- pérdidas estimadas por telemetría UDP;
-- carga media/máxima del ESP32;
-- tasa efectiva de tramas;
-- observaciones sobre continuidad visual.
+The complete Python test suite reports **82 passing tests**. Repeatable
+physical ESP32 validation should be expanded with extended sessions and
+sufficient statistical repetitions.
 
 ---
 
-## Prueba manual rápida (firmware solo)
+## Experimental observation: frames with invalid CRC
 
-Con un terminal serial a **1500000** baud (herramienta que soporte binario):
+During real-world sessions longer than 10 minutes, frames with altered data
+and mismatched CRCs have been observed, averaging approximately 1.5 frames.
+The recorded system metrics remained consistent, and the interface
+visualization stayed smooth.
+
+These frames should not automatically be interpreted as sequence losses:
+the receiver rejects frames that fail CRC validation. Their rejection does
+not necessarily imply a sequence gap, and no visible interruption in playback
+or in the time-domain and spectral views was observed.
+
+For reproducible validation, record the following for each session:
+
+- total duration;
+- number of received frames;
+- number of frames with invalid CRC;
+- number of actual sequence gaps;
+- header errors;
+- UDP telemetry losses estimated;
+- average/maximum ESP32 processing load;
+- effective frame rate;
+- observations about visual continuity.
+
+---
+
+## Quick manual test (firmware only)
+
+Use a serial terminal at **1500000** baud that supports binary data:
 
 ```text
 > START
 < READY
 > SYNC_ACK
-< [bytes PDC2 SYNC_OK]
-  (comienzan tramas PDS2)
+< [PDC2 SYNC_OK bytes]
+  (PDS2 frames start)
 > x
 < [PDC2 END_STREAM][PDC2 FINAL_ACK]
 ```
 
-Sin `SYNC_ACK`, no debe salir audio por UART aunque el I2S siga activo hacia la bocina.
+Without `SYNC_ACK`, no audio should be sent over UART, even if I2S output to
+the speaker remains active.

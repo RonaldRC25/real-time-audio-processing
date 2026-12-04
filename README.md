@@ -1,66 +1,65 @@
 # PDS-TR
 
-**PDS-TR** es un sistema de adquisición, transmisión y procesamiento digital de señales en tiempo real para un ESP32. Adquiere audio de un INMP441, permite visualizar y comparar la señal original y filtrada, y presenta los resultados mediante una interfaz gráfica en Python.
+**PDS-TR** is a real-time digital signal acquisition, transmission, and processing system built around an ESP32. It acquires audio from an INMP441 microphone, displays and compares the original and filtered signals, and presents the results through a Python graphical interface.
 
 <p align="center">
   <img src="docs/diagrama_sistema/diagrama_sistema.png"
-       alt="Diagrama general del funcionamiento del sistema PDS-TR"
+       alt="PDS-TR system operation overview"
        width="900">
 </p>
 
 <p align="center">
-  <em>Arquitectura general: adquisición, procesamiento, transporte y visualización.</em>
+  <em>System overview: acquisition, processing, transport, and visualization.</em>
 </p>
 
-## Funcionalidades
+## Features
 
-- Adquisición de audio mono a 16 kHz.
-- Transporte PDS1/PDS2 por USB-serial.
-- Modos **ORIGINAL** y **GRAVES**.
-- Filtro de graves ejecutado en el ESP32.
-- Comparación opcional con una implementación de referencia en Python.
-- Telemetría UDP con estado de sesión, carga de procesamiento y diagnósticos.
-- FFT y PSD mediante una ventana deslizante de 1024 muestras.
-- Handshake, cierre controlado y reporte final de sesión.
-- Visualización temporal y espectral de entrada y salida.
+- 16 kHz mono audio acquisition.
+- PDS1/PDS2 transport over USB serial.
+- **ORIGINAL** and **GRAVES** modes.
+- Low-frequency filter running on the ESP32.
+- Optional comparison against a Python reference implementation.
+- UDP telemetry for session status, processing load, and diagnostics.
+- FFT and PSD analysis using a 1024-sample sliding window.
+- Handshake, controlled shutdown, and final session report.
+- Time-domain and spectral visualization of input and output.
 
-## Arquitectura general
+## System architecture
 
 ```text
 INMP441 -> ESP32 -> USB-serial PDS1/PDS2 -> PC Python -> GUI
                        |
-                       +----> Telemetría UDP opcional
+                       +----> Optional UDP telemetry
 ```
 
-El firmware y los módulos principales están organizados así:
+The firmware and main modules are organized as follows:
 
-| Componente | Responsabilidad |
+| Component | Responsibility |
 |---|---|
-| `PDS_TR_ESP32_PDS2_v0_4_0_session/` | Firmware ESP32, adquisición I2S, filtro y protocolo PDS2/PDC2 |
-| `network/` | Receptores serial/UDP y coordinación de sesiones |
-| `protocol/` | Cabeceras, decodificación, CRC y mensajes de control |
-| `processing/` | Preprocesamiento, filtros y análisis espectral |
-| `buffer/` | Buffer circular para bloques de audio |
-| `visualisation/` | Representación temporal y espectral |
-| `utils/` | Evaluación y reporte final de sesiones |
-| `tests/` | Pruebas unitarias e integración sintética |
+| `PDS_TR_ESP32_PDS2_v0_4_0_session/` | ESP32 firmware, I2S acquisition, filtering, and PDS2/PDC2 protocols |
+| `network/` | Serial/UDP receivers and session coordination |
+| `protocol/` | Headers, decoding, CRC, and control messages |
+| `processing/` | Preprocessing, filters, and spectral analysis |
+| `buffer/` | Circular audio buffers |
+| `visualisation/` | Time-domain and spectral visualization |
+| `utils/` | Evaluation and final session reports |
+| `tests/` | Unit and synthetic integration tests |
 
-## Requisitos
+## Requirements
 
-- Windows, macOS o Linux.
-- Python 3.10 o superior.
-- ESP32 compatible.
-- Arduino ESP32 core 3.0 o posterior para flashear el firmware.
-- Puerto USB-serial disponible.
+- Windows, macOS, or Linux.
+- Python 3.10 or later.
+- Compatible ESP32 board.
+- Arduino ESP32 core 3.0 or later to flash the firmware.
+- Available USB serial port.
 
-El software puede ejecutarse en las tres plataformas mediante `pyserial`.
-La ejecución física no ha sido validada de manera repetible en macOS y Linux,
-por lo que estos pasos corresponden a compatibilidad prevista y no a una
-certificación probada en hardware. En Windows, la consola UDP separada se
-abre automáticamente; en macOS y Linux, el resumen permanece en la terminal
-principal.
+The software is designed to run on all three platforms using `pyserial`.
+Repeated hardware validation has not yet been performed on macOS or Linux, so
+their support is expected compatibility rather than verified hardware
+certification. On Windows, UDP telemetry opens in a separate console; on
+macOS and Linux, telemetry remains in the main terminal.
 
-Instalar las dependencias:
+Install the dependencies:
 
 ```powershell
 python -m venv .venv
@@ -68,17 +67,25 @@ python -m venv .venv
 python -m pip install -r requirements.txt
 ```
 
-## Configuración
+On macOS or Linux, activate the virtual environment with:
 
-Antes de ejecutar el proyecto, revise [config/settings.py](config/settings.py):
+```bash
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
 
-- Puerto e interfaz serial.
-- Frecuencia de muestreo y tamaño de bloque.
-- Dirección UDP y intervalos de telemetría.
-- Umbrales de validación de sesión.
-- Parámetros de FFT y PSD.
+## Configuration
 
-En el firmware, configure las credenciales locales sin subirlas al repositorio:
+Before running the project, review [config/settings.py](config/settings.py):
+
+- Serial port and interface.
+- Sample rate and block size.
+- UDP address and telemetry intervals.
+- Session validation thresholds.
+- FFT and PSD parameters.
+
+Set local network credentials in the firmware, and do not commit them to the
+repository:
 
 ```cpp
 #define DIAG_WIFI_SSID       ""
@@ -86,114 +93,127 @@ En el firmware, configure las credenciales locales sin subirlas al repositorio:
 #define DIAG_PC_IP           ""
 ```
 
-## Ejecución
+## Usage
 
-PDS1:
+Run PDS1:
 
 ```powershell
 python app.py --protocol pds1 --port COM6
 ```
 
-Ejemplos según el sistema operativo:
+Serial port examples by operating system:
 
 ```text
 Windows: COM6
-Linux:   /dev/ttyUSB0 o /dev/ttyACM0
-macOS:   /dev/cu.usbmodemXXXX o /dev/cu.SLAB_USBtoUART
+Linux:   /dev/ttyUSB0 or /dev/ttyACM0
+macOS:   /dev/cu.usbmodemXXXX or /dev/cu.SLAB_USBtoUART
 ```
 
-PDS2 en modo GRAVES:
+Run PDS2 in GRAVES mode:
 
 ```powershell
 python app.py --protocol pds2 --port COM6 --mode graves
 ```
 
-PDS2 con telemetría UDP:
+Run PDS2 with UDP telemetry:
 
 ```powershell
 python app.py --protocol pds2 --port COM6 --mode graves --udp-telemetry
 ```
 
-Comparar el filtro ESP32 con el filtro teórico del PC:
+Compare the ESP32 filter against the PC reference filter:
 
 ```powershell
 python app.py --protocol pds2 --port COM6 --mode graves --compare-filter
 ```
 
-Cambie el puerto por el correspondiente a su sistema. Cierre el Monitor Serial
-de Arduino antes de iniciar PDS2. La sintaxis general es:
+Replace the port with the one used by your system. Close the Arduino Serial
+Monitor before starting PDS2. General command:
 
 ```bash
 python app.py --protocol pds2 --port PUERTO_REAL --mode graves
 ```
 
-## Diagramas de hardware
+## Hardware diagrams
 
 <p align="center">
   <img src="docs/circuito/clasic_circuit.jpg"
-       alt="Diagrama clásico de conexiones del circuito PDS-TR"
+       alt="Classic PDS-TR circuit wiring diagram"
        width="720">
 </p>
 
 <p align="center">
-  <em>Conexiones principales del sistema.</em>
+  <em>Main system connections.</em>
 </p>
 
 <p align="center">
   <img src="docs/circuito/circuito_cyberpunk_componentes.png"
-       alt="Diagrama de componentes del circuito PDS-TR"
+       alt="PDS-TR circuit component diagram"
        width="720">
 </p>
 
 <p align="center">
-  <em>Distribución de componentes y conexiones eléctricas.</em>
+  <em>Component layout and electrical connections.</em>
 </p>
 
-## Análisis espectral
+## Spectral analysis
 
-La GUI utiliza una ventana deslizante que contiene **1024 muestras reales**, equivalentes a 64 ms a 16 kHz. Cada nuevo bloque desplaza la ventana 160 muestras, es decir, 10 ms.
+The GUI uses a sliding window containing **1024 real samples**, equivalent to
+64 ms at 16 kHz. Each new block advances the window by 160 samples, or 10 ms.
 
-- FFT: 1024 puntos, sin zero-padding y con ventana Hann.
-- Resolución frecuencial: 15.625 Hz.
-- PSD: Welch con segmentos de 512 muestras y solapamiento de 256.
-- Muestra completa: primera actualización después de acumular 1024 muestras.
-- Al cambiar de modo se reinicia el historial para evitar mezclar ORIGINAL y GRAVES.
+- FFT: 1024 points, no zero-padding, Hann window.
+- Frequency resolution: 15.625 Hz.
+- PSD: Welch method with 512-sample segments and 256-sample overlap.
+- First complete spectrum: after 1024 samples have been accumulated.
+- The history resets on mode changes to prevent mixing ORIGINAL and GRAVES data.
 
-## Pruebas
+## Tests
 
-Ejecutar la suite completa:
+Run the complete test suite:
 
 ```powershell
 python -m pytest -q
 ```
 
-Las pruebas dirigidas al análisis espectral pueden ejecutarse con:
+Run the focused spectral analysis tests with:
 
 ```powershell
 python -m pytest -q tests/test_spectral_analysis.py tests/test_spectral_integration.py
 ```
 
-Las pruebas automatizadas cubren protocolos, receptores, sincronía de canales y análisis espectral. La validación gráfica y física requiere el ESP32 conectado.
+Automated tests cover protocols, receivers, channel synchronization, and
+spectral analysis. GUI and hardware validation require a connected ESP32.
 
-## Validación experimental
+## Experimental validation
 
-Durante pruebas prolongadas con el sistema implementado, superiores a
-10 minutos, se ha observado consistencia en las métricas principales y una
-visualización continua y fluida. En algunas sesiones se registraron tramas
-cuyos datos estaban alterados y cuyo CRC no coincidió, con una cantidad mínima
-de aproximadamente **1.5 tramas en promedio**.
+During extended tests lasting more than 10 minutes, the main metrics remained
+consistent and the visualization stayed continuous and smooth. Some sessions
+recorded frames with altered data and a CRC mismatch, averaging approximately
+**1.5 frames**.
 
-Estas tramas fueron rechazadas por el receptor al detectar que su contenido
-no superaba la validación CRC. Esto no representa necesariamente una pérdida
-de tramas completa ni produjo una interrupción perceptible en la interfaz.
-Las métricas deben interpretarse por sesión junto con el número total de
-tramas, la duración y el registro serial/UDP.
+The receiver rejected these frames because they failed CRC validation. This
+observation should not be confused with sequence gaps or assumed to indicate
+complete frame loss; no perceptible interruption in the interface was
+observed. Interpret metrics per session alongside the total frame count,
+duration, and serial/UDP logs.
 
-Las pruebas prolongadas y su cálculo estadístico deben registrarse como
-observaciones experimentales hasta contar con suficientes sesiones repetibles
-para estimar una tasa y una desviación representativas.
+These results are preliminary experimental observations. Record repeated
+sessions before drawing conclusions about representative rates or variability.
 
 ## Firmware
 
-La guía técnica del firmware v0.4.0, el handshake PDC2 y los criterios de aceptación están en [docs/FIRMWARE.md](docs/FIRMWARE.md).
+The firmware v0.4.0 guide, PDC2 handshake, and acceptance criteria are
+documented in [docs/FIRMWARE.md](docs/FIRMWARE.md).
+
+## Support this project
+
+<p align="center">
+  <img src="docs/assets/star.gif"
+       alt="Animated golden star"
+       width="220">
+  <br>
+  <strong>⭐ If you find this project useful, please give it a star!</strong>
+  <br>
+  Your support motivates us to keep improving the project and sharing more up-to-date versions.
+</p>
 
