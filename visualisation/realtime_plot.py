@@ -20,7 +20,6 @@ from matplotlib.animation import FuncAnimation
 from matplotlib.gridspec import GridSpec
 from matplotlib.ticker import EngFormatter
 from matplotlib.widgets import RadioButtons
-from scipy.signal import welch
 
 
 class RealtimePlot:
@@ -52,6 +51,7 @@ class RealtimePlot:
         self._latest_metrics = {}
         self._latest_input = np.empty(0, dtype=np.float32)
         self._latest_output = np.empty(0, dtype=np.float32)
+        self._spectral_frame = None
 
         self.colors = {
             "input": "#2F80ED",       # azul
@@ -146,6 +146,7 @@ class RealtimePlot:
         self._output.clear()
         self._latest_input = np.empty(0, dtype=np.float32)
         self._latest_output = np.empty(0, dtype=np.float32)
+        self._spectral_frame = None
         output_visible = mode in ("GRAVES", "PDS1")
         for line in (self.line_output, self.line_fft_output, self.line_psd_output):
             line.set_visible(output_visible)
@@ -192,7 +193,7 @@ class RealtimePlot:
             raise ValueError("La señal contiene valores NaN o infinitos.")
         return arr
 
-    def push(self, input_block, output_block=None, metrics=None):
+    def push(self, input_block, output_block=None, metrics=None, spectral_frame=None):
         """Publica entrada y, si existe, salida. None significa canal no transmitido."""
         x = self._to_float_array(input_block)
         y = None if output_block is None else self._to_float_array(output_block)
@@ -209,32 +210,51 @@ class RealtimePlot:
         self._latest_output = np.empty(0, dtype=np.float32) if y is None else y.copy()
         self._latest_metrics = dict(metrics or {})
         self._frames_received += 1
+        if spectral_frame is not None:
+            self._set_spectral_frame(spectral_frame)
 
-    def _spectrum(self, x):
-        if x.size == 0:
-            return np.array([0.0]), np.array([0.0])
-        n = min(x.size, self.n_fft)
-        segment = x[-n:].astype(np.float64)
-        window = np.hanning(n)
-        if not np.any(window):
-            window = np.ones(n)
-        scale = max(float(np.sum(window)), np.finfo(float).eps)
-        spec = np.abs(np.fft.rfft(segment * window, n=self.n_fft)) / scale
-        if self.n_fft % 2 == 0:
-            spec[1:-1] *= 2
+    def _set_spectral_frame(self, frame):
+        """Actualiza FFT/PSD exclusivamente con una ventana completa del analizador."""
+        self._spectral_frame = frame
+        if frame is None:
+            self.line_fft_input.set_data([], [])
+            self.line_fft_output.set_data([], [])
+            self.line_psd_input.set_data([], [])
+            self.line_psd_output.set_data([], [])
+            return
+
+        self.line_fft_input.set_data(frame.frequencies_hz, frame.input_amplitude)
+        if frame.output_available and frame.output_amplitude is not None:
+            self.line_fft_output.set_data(frame.frequencies_hz, frame.output_amplitude)
         else:
-            spec[1:] *= 2
-        freqs = np.fft.rfftfreq(self.n_fft, 1 / self.fs)
-        return freqs, spec
+            self.line_fft_output.set_data([], [])
 
-    def _psd(self, x):
-        if x.size < 2:
-            return np.array([]), np.array([])
-        nperseg = min(self.n_fft, x.size)
-        freqs, pxx = welch(x.astype(np.float64), fs=self.fs, window="hann",
-                           nperseg=nperseg, noverlap=nperseg // 2,
-                           detrend="constant", scaling="density")
-        return freqs, pxx
+        self.line_psd_input.set_data(
+            frame.psd_frequencies_hz, np.maximum(frame.input_psd, 1e-15)
+        )
+        if frame.output_available and frame.output_psd is not None:
+            self.line_psd_output.set_data(
+                frame.psd_frequencies_hz, np.maximum(frame.output_psd, 1e-15)
+            )
+        else:
+            self.line_psd_output.set_data([], [])
+
+        amp_values = [frame.input_amplitude]
+        if frame.output_amplitude is not None:
+            amp_values.append(frame.output_amplitude)
+        max_amp = max(float(np.max(v)) for v in amp_values if v.size)
+        self.ax_fft.set_ylim(0, max(max_amp * 1.15, 1e-6))
+        self.ax_fft.set_xlim(0, self.fs / 2)
+
+        psd_values = [frame.input_psd]
+        if frame.output_psd is not None:
+            psd_values.append(frame.output_psd)
+        positive = np.concatenate([v[v > 0] for v in psd_values if v.size])
+        if positive.size:
+            self.ax_psd.set_ylim(
+                max(float(np.min(positive)) * 0.5, 1e-15),
+                max(float(np.max(positive)) * 2.0, 1e-14),
+            )
 
     @staticmethod
     def _rms(x):
@@ -289,34 +309,8 @@ class RealtimePlot:
                       float(np.max(np.abs(y_hist))) if y_hist.size else 0.0, 1e-4)
         self.ax_time.set_ylim(-max_abs * 1.15, max_abs * 1.15)
 
-        x = self._latest_input
-        y = self._latest_output
-        fx, ax = self._spectrum(x)
-        self.line_fft_input.set_data(fx, ax)
-        if y.size:
-            fy, ay = self._spectrum(y)
-            self.line_fft_output.set_data(fy, ay)
-        else:
-            fy, ay = np.array([]), np.array([])
-            self.line_fft_output.set_data([], [])
-        max_amp = max(float(np.max(ax)) if ax.size else 0.0,
-                      float(np.max(ay)) if ay.size else 0.0, 1e-6)
-        self.ax_fft.set_ylim(0, max_amp * 1.15)
-        self.ax_fft.set_xlim(0, self.fs / 2)
-
-        fpx, pxx = self._psd(x)
-        self.line_psd_input.set_data(fpx, np.maximum(pxx, 1e-15))
-        if y.size:
-            fpy, pyy = self._psd(y)
-            self.line_psd_output.set_data(fpy, np.maximum(pyy, 1e-15))
-        else:
-            pyy = np.array([])
-            self.line_psd_output.set_data([], [])
-        positive = [v[v > 0] for v in (pxx, pyy) if v.size]
-        psd_values = np.concatenate(positive) if positive else np.array([])
-        if psd_values.size:
-            self.ax_psd.set_ylim(max(float(np.min(psd_values)) * 0.5, 1e-15),
-                                 max(float(np.max(psd_values)) * 2.0, 1e-14))
+        # El espectro se actualiza al recibir un SpectralFrame completo (1024 muestras).
+        # La GUI solo dibuja; no calcula FFT/PSD ni bloquea al consumidor con ese trabajo.
         self._draw_metrics()
         self.status_text.set_text(f"EN VIVO  •  {self.fs / 1000:g} kHz  •  S24LE  •  {self.mode}")
         return (self.line_input, self.line_output, self.line_fft_input,

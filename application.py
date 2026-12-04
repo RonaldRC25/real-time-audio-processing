@@ -21,6 +21,7 @@ from config.settings import (
     BLOCK_SAMPLES, RING_BUFFER_SAMPLES, REPORT_PERIOD_S,
     SESSION_FINAL_ACK_TIMEOUT_S, SERIAL_DRAIN_TIMEOUT_S,
     PDS2_HANDSHAKE_TIMEOUT_S, PDS2_STARTUP_DELAY_S,
+    FFT_WINDOW_SAMPLES, FFT_HOP_SAMPLES, PSD_NPERSEG, PSD_NOVERLAP,
 )
 from buffer.ring_buffer import RingBuffer
 from network.serial_receiver import SerialReceiver
@@ -28,6 +29,7 @@ from network.pds2_serial_receiver import PDS2SerialReceiver
 from network.serial_session import SerialSession
 from processing.preprocess import to_normalized
 from processing.filter import ButterworthLowPass
+from processing.spectral_analysis import SlidingSpectrumAnalyzer
 from processing.filter_comparison import (
     FirmwareFilterComparator,
     format_filter_comparison,
@@ -118,6 +120,14 @@ class PDSRealtimeApp:
             mode_callback=self.request_mode if protocol == "pds2" else None,
         )
         self.filter = ButterworthLowPass(sample_rate=SAMPLE_RATE)
+        self.spectral_analyzer = SlidingSpectrumAnalyzer(
+            sample_rate=SAMPLE_RATE,
+            block_samples=BLOCK_SAMPLES,
+            window_samples=FFT_WINDOW_SAMPLES,
+            hop_samples=FFT_HOP_SAMPLES,
+            psd_nperseg=PSD_NPERSEG,
+            psd_noverlap=PSD_NOVERLAP,
+        )
         self.stop_event = threading.Event()
         self.consumer_thread = None
         self._last_stats_time = 0.0
@@ -277,6 +287,19 @@ print('-' * 76, flush=True)
         logger.info("Aplicación iniciada: %s por %s a %d baudios.",
                     self.protocol.upper(), self.port, self.baudrate)
 
+    def _publish_plot_block(self, input_block, output_block=None, metrics=None):
+        """Envía el mismo bloque temporal y su análisis espectral a la GUI."""
+        spectral_frame = None
+        spectral_analyzer = getattr(self, "spectral_analyzer", None)
+        if spectral_analyzer is not None:
+            spectral_frame = self.spectral_analyzer.process_block(
+                input_block, output_block
+            )
+        self.plot.push(
+            input_block, output_block, metrics=metrics,
+            spectral_frame=spectral_frame,
+        )
+
     def request_mode(self, mode: str):
         """Callback del selector de GUI: solicita el modo PDS2 al firmware."""
         if self.protocol != "pds2":
@@ -285,6 +308,8 @@ print('-' * 76, flush=True)
         if mode not in ("ORIGINAL", "GRAVES") or mode == self.mode:
             return
         try:
+            # No mezclar ventanas espectrales de dos modos distintos.
+            self.spectral_analyzer.reset()
             # Evitar que muestras acumuladas del modo anterior aparezcan como live.
             self.input_ring.clear()
             self.filtered_ring.clear()
@@ -396,7 +421,7 @@ print('-' * 76, flush=True)
                     if samples.size == BLOCK_SAMPLES:
                         x = to_normalized(samples)
                         y = self.filter.process(x)
-                        self.plot.push(x, y, metrics={"mode": "PDS1"})
+                        self._publish_plot_block(x, y, metrics={"mode": "PDS1"})
                     continue
             else:
                 # Wait until the receiver has actually observed the requested
@@ -409,7 +434,8 @@ print('-' * 76, flush=True)
                         and actual_mode_code != self._last_receiver_mode):
                     if self._last_receiver_mode is not None:
                         # Drop samples queued across the firmware's mode boundary
-                        # so input/filter blocks remain aligned.
+                        # so input/filter blocks and spectral history remain aligned.
+                        self.spectral_analyzer.reset()
                         self.input_ring.clear()
                         self.filtered_ring.clear()
                     self._last_receiver_mode = actual_mode_code
@@ -429,7 +455,7 @@ print('-' * 76, flush=True)
                             x = to_normalized(in_samples)
                             y = to_normalized(out_samples)
                             stats = self.receiver.statistics()
-                            self.plot.push(x, y, metrics={
+                            self._publish_plot_block(x, y, metrics={
                                 "mode": "GRAVES",
                                 "sequence": stats.get("last_sequence"),
                             })
@@ -439,7 +465,7 @@ print('-' * 76, flush=True)
                     if in_samples.size == BLOCK_SAMPLES:
                         x = to_normalized(in_samples)
                         stats = self.receiver.statistics()
-                        self.plot.push(x, None, metrics={
+                        self._publish_plot_block(x, None, metrics={
                             "mode": "ORIGINAL",
                             "sequence": stats.get("last_sequence"),
                         })

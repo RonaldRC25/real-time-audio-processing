@@ -123,3 +123,26 @@ if PDS2_SERIAL_BAUDRATE <= 0 or PDS2_HANDSHAKE_TIMEOUT_S <= 0:
     raise ValueError("Baudrate y timeout de handshake PDS2 deben ser positivos")
 if PDS2_STARTUP_DELAY_S < 0:
     raise ValueError("PDS2_STARTUP_DELAY_S no puede ser negativo")
+
+
+# =============================================================================
+# PDS-TR | Análisis espectral en ventana deslizante (PC)
+# =============================================================================
+# Fs=16 kHz. La ventana contiene 1024 muestras reales (64 ms).
+# Cada bloque nuevo desplaza 160 muestras (10 ms). No se aplica zero-padding.
+FFT_WINDOW_SAMPLES = 1024
+FFT_HOP_SAMPLES = BLOCK_SAMPLES
+FFT_WINDOW_TYPE = "hann"
+
+# PSD de Welch: segmentos de 512 muestras con 256 muestras de solapamiento.
+PSD_NPERSEG = 512
+PSD_NOVERLAP = PSD_NPERSEG // 2
+
+if FFT_WINDOW_SAMPLES < BLOCK_SAMPLES:
+    raise ValueError("FFT_WINDOW_SAMPLES debe ser >= BLOCK_SAMPLES")
+if FFT_HOP_SAMPLES <= 0 or FFT_HOP_SAMPLES > FFT_WINDOW_SAMPLES:
+    raise ValueError("FFT_HOP_SAMPLES debe estar entre 1 y FFT_WINDOW_SAMPLES")
+if PSD_NPERSEG < 2 or PSD_NPERSEG > FFT_WINDOW_SAMPLES:
+    raise ValueError("PSD_NPERSEG debe estar entre 2 y FFT_WINDOW_SAMPLES")
+if not 0 <= PSD_NOVERLAP < PSD_NPERSEG:
+    raise ValueError("PSD_NOVERLAP debe estar entre 0 y PSD_NPERSEG-1")
