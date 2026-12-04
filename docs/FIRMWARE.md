@@ -9,14 +9,8 @@ validación con ESP32 físico pendiente.
 
 ## Seguridad
 
-El archivo `.ino` que compartiste contenía credenciales Wi-Fi reales
-(`rdnote14` / contraseña en claro).
-
-**Acciones obligatorias:**
-1. **Rotar inmediatamente** esa contraseña Wi-Fi.
-2. En el código distribuido las macros quedan **vacías**.
-3. Rellena SSID/clave/IP **solo en tu copia local** antes de flashear.
-4. No vuelvas a commitear ni adjuntar secretos.
+Las macros de red quedan vacías en el repositorio. Rellena SSID, clave e IP
+solo en tu copia local antes de flashear y no publiques secretos.
 
 ---
 
@@ -111,6 +105,7 @@ pero no se ha probado con un ESP32 físico.
 | `network/pds2_serial_receiver.py` | Demultiplexa PDS2/PDC2 y valida los campos y CRC usando el parser compartido. |
 | `network/serial_session.py` | Ejecuta START → READY → SYNC_ACK → SYNC_OK y STOP → END_STREAM → FINAL_ACK. |
 | `application.py` | Mantiene el consumidor hasta detener serial/UDP y procesa los bloques completos recibidos. |
+| `processing/filter_comparison.py` | Con `--compare-filter`, calcula en PC DC blocker + Butterworth y compara contra GRAVES por frame/secuencia. |
 | `network/udp_log_receiver.py` | Correlaciona la telemetría final por `session_id`. |
 | `utils/session_report.py` | Rechaza cierre normal con END_STREAM inconsistente, `drain_status` fallido o ACK inválido. |
 
@@ -151,9 +146,41 @@ serial_session.request_controlled_stop()  # x
 | TC-13 | Snapshot UDP final | Sí (si Wi-Fi) |
 | TC-15 | Comandos inválidos no bloquean | Sí |
 
-La suite Python completa registra 68 pruebas aprobadas en esta revisión.
-La compilación/flasheo y la prueba de interoperabilidad con hardware siguen
-pendientes.
+La opción de comparación es diagnóstica, opcional y no modifica la salida
+PDS2 normal. Descarta los primeros 20 frames para mitigar el estado DC previo
+al handshake; secuencia con huecos o cierre serial inválido anula el resultado.
+
+La suite Python completa registra 82 pruebas aprobadas.
+La validación física repetible con el ESP32 debe ampliarse con sesiones
+prolongadas y suficientes repeticiones estadísticas.
+
+---
+
+## Observación experimental de tramas con CRC inválido
+
+En sesiones reales prolongadas, superiores a 10 minutos, se han registrado
+tramas con datos alterados y CRC no coincidente, con una cantidad mínima de
+aproximadamente 1.5 tramas en promedio. Las métricas registradas por el
+sistema permanecieron consistentes y la interfaz mostró una reproducción
+fluida.
+
+Estas tramas no deben interpretarse automáticamente como tramas perdidas:
+el receptor las rechaza al fallar la validación CRC. Su rechazo no implica
+necesariamente un hueco de secuencia ni produjo una interrupción visible en
+la reproducción ni en las ventanas temporales o espectrales.
+
+Para documentar una validación reproducible conviene conservar, por cada
+sesión:
+
+- duración total;
+- número de tramas recibidas;
+- número de tramas con CRC inválido;
+- número de huecos de secuencia reales;
+- errores de cabecera;
+- pérdidas estimadas por telemetría UDP;
+- carga media/máxima del ESP32;
+- tasa efectiva de tramas;
+- observaciones sobre continuidad visual.
 
 ---
 
