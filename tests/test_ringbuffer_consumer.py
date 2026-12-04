@@ -5,6 +5,9 @@ protocol/ y buffer/). No abre GUI ni realiza DSP.
 
 Ejemplo Windows:
     python test_ringbuffer_consumer.py --port COM6 --duration 60
+Ejemplos Linux/macOS:
+    python test_ringbuffer_consumer.py --port /dev/ttyUSB0 --duration 60
+    python test_ringbuffer_consumer.py --port /dev/cu.usbmodemXXXX --duration 60
 """
 
 from __future__ import annotations
@@ -23,7 +26,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Prueba serial PDS-TR con consumo concurrente del RingBuffer"
     )
-    parser.add_argument("--port", required=True, help="Puerto COM del ESP32, por ejemplo COM6")
+    parser.add_argument(
+        "--port",
+        required=True,
+        help="Puerto serial del ESP32: COM6, /dev/ttyUSB0 o /dev/cu.usbmodemXXXX",
+    )
     parser.add_argument("--baud", type=int, default=921600, help="Baudios (default: 921600)")
     parser.add_argument("--duration", type=float, default=60.0, help="Duracion de prueba en segundos")
     parser.add_argument(

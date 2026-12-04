@@ -7,7 +7,8 @@ Actualización: centralización de parámetros de diagnóstico, umbrales de
 evaluación y tiempos de cierre controlado de sesión.
 """
 
-# USB-serial (ajustar al puerto COM real)
+# USB-serial (ajustar al puerto real del sistema operativo)
+# Ejemplos: COM6 (Windows), /dev/ttyUSB0 (Linux), /dev/cu.usbmodemXXXX (macOS).
 SERIAL_PORT = "COM6"
 SERIAL_BAUDRATE = 921600
 SERIAL_TIMEOUT = 0.05

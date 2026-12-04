@@ -19,12 +19,14 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Ejemplos:\n"
             "  python app.py --protocol pds1 --port COM6\n"
+            "  python app.py --protocol pds2 --port /dev/ttyUSB0\n"
+            "  python app.py --protocol pds2 --port /dev/cu.usbmodemXXXX\n"
             "  python app.py --protocol pds2 --mode graves\n"
             "  python app.py --protocol pds2  # handshake obligatorio del firmware\n"
         ),
     )
-    parser.add_argument("--port", default=SERIAL_PORT, metavar="COMx",
-                        help="Puerto serial del ESP32.")
+    parser.add_argument("--port", default=SERIAL_PORT, metavar="PUERTO",
+                        help="Puerto serial: COMx en Windows, /dev/tty* en Linux o /dev/cu.* en macOS.")
     parser.add_argument("--protocol", choices=("pds1", "pds2"), default="pds1",
                         help="Protocolo de audio: PDS1 legacy o PDS2.")
     parser.add_argument("--mode", choices=("original", "graves"), default="graves",

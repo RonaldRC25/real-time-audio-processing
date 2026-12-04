@@ -60,7 +60,10 @@ class SerialReceiver:
         restart_frames: int = SEQUENCE_RESTART_FRAMES,
     ) -> None:
         if not port or not port.strip():
-            raise ValueError("Debe especificarse un puerto serial, por ejemplo COM6.")
+            raise ValueError(
+                "Debe especificarse un puerto serial, por ejemplo COM6 "
+                "(Windows), /dev/ttyUSB0 (Linux) o /dev/cu.usbmodemXXXX (macOS)."
+            )
         if baudrate <= 0:
             raise ValueError("baudrate debe ser > 0.")
         if timeout <= 0:

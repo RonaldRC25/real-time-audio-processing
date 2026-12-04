@@ -51,7 +51,11 @@ def run_mode(receiver, mode, seconds):
 
 def main():
     ap = argparse.ArgumentParser(description="Live PDS2 receiver Phase 3 test")
-    ap.add_argument("--port", required=True, help="ESP32 COM port, e.g. COM6")
+    ap.add_argument(
+        "--port",
+        required=True,
+        help="ESP32 serial port: COM6 (Windows), /dev/ttyUSB0 (Linux), or /dev/cu.usbmodemXXXX (macOS)",
+    )
     ap.add_argument("--baud", type=int, default=2_000_000)
     ap.add_argument("--duration", type=float, default=10.0, help="seconds per mode")
     ap.add_argument("--mode", choices=("both", "original", "graves"), default="both")

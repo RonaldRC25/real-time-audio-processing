@@ -12,7 +12,7 @@ Responsabilidades:
   confirmación final cuando el firmware la soporta.
 
 Este módulo no:
-- Abre directamente el puerto COM.
+- Abre directamente el puerto serial.
 - Lee o interpreta tramas binarias.
 - Modifica los buffers.
 - Realiza procesamiento digital de señales.

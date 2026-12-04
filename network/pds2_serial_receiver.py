@@ -49,7 +49,10 @@ class PDS2SerialReceiver:
                  on_frame: Optional[Callable[[AudioFrame], None]] = None,
                  synchronized: bool = False):
         if not port or not port.strip():
-            raise ValueError("Specify a serial port such as COM6")
+            raise ValueError(
+                "Specify a serial port such as COM6 (Windows), "
+                "/dev/ttyUSB0 (Linux), or /dev/cu.usbmodemXXXX (macOS)"
+            )
         if baudrate <= 0 or timeout <= 0:
             raise ValueError("baudrate and timeout must be positive")
         self.input_ring = input_ring
