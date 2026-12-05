@@ -3,8 +3,8 @@
 **PDS-TR** is a real-time digital signal acquisition, transmission, and processing system built around an ESP32. It acquires audio from an INMP441 microphone, displays and compares the original and filtered signals, and presents the results through a Python graphical interface.
 
 <p align="center">
-  <img src="docs/diagrama_sistema/diagrama_sistema.png"
-       alt="PDS-TR system operation overview"
+  <img src="docs/diagrama_sistema/diagrama_system.png"
+       alt="PDS-TR functional architecture and real-time audio processing flow"
        width="900">
 </p>
 
