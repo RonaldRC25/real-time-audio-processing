@@ -18,7 +18,7 @@ from config.app_config import AppConfig
 
 from config.settings import (
     SERIAL_BAUDRATE, SERIAL_TIMEOUT, SAMPLE_RATE,
-    BLOCK_SAMPLES, RING_BUFFER_SAMPLES, REPORT_PERIOD_S,
+    BLOCK_SAMPLES, RING_BUFFER_SAMPLES, REPORT_PERIOD_S, GUI_UPDATE_HZ,
     SESSION_FINAL_ACK_TIMEOUT_S, SERIAL_DRAIN_TIMEOUT_S,
     PDS2_HANDSHAKE_TIMEOUT_S, PDS2_STARTUP_DELAY_S,
     FFT_WINDOW_SAMPLES, FFT_HOP_SAMPLES, PSD_NPERSEG, PSD_NOVERLAP,
@@ -476,7 +476,7 @@ print('-' * 76, flush=True)
     def run(self):
         try:
             self.start()
-            self.plot.show(interval_ms=100)
+            self.plot.show(interval_ms=max(1, round(1000 / GUI_UPDATE_HZ)))
         finally:
             self.stop()
 

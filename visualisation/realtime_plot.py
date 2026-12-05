@@ -13,6 +13,7 @@ Dependencias: numpy, matplotlib, scipy.
 from __future__ import annotations
 
 from collections import deque
+import threading
 import time
 import numpy as np
 import matplotlib.pyplot as plt
@@ -43,15 +44,15 @@ class RealtimePlot:
         self.mode = str(mode).upper()
         self._mode_callback = mode_callback
         self._max_samples = max(self.block_samples, int(self.fs * self.history_seconds))
+        self._data_lock = threading.Lock()
         self._input = deque(maxlen=self._max_samples)
         self._output = deque(maxlen=self._max_samples)
-        self._last_update = 0.0
         self._frames_received = 0
-        self._dropped_visual_frames = 0
         self._latest_metrics = {}
         self._latest_input = np.empty(0, dtype=np.float32)
         self._latest_output = np.empty(0, dtype=np.float32)
         self._spectral_frame = None
+        self._rendered_spectral_frame = None
 
         self.colors = {
             "input": "#2F80ED",       # azul
@@ -142,11 +143,15 @@ class RealtimePlot:
         """Cambia la presentación y descarta el historial del modo anterior."""
         mode = str(mode).upper()
         self.mode = mode
-        self._input.clear()
-        self._output.clear()
-        self._latest_input = np.empty(0, dtype=np.float32)
-        self._latest_output = np.empty(0, dtype=np.float32)
-        self._spectral_frame = None
+        with self._data_lock:
+            self._input.clear()
+            self._output.clear()
+            self._latest_input = np.empty(0, dtype=np.float32)
+            self._latest_output = np.empty(0, dtype=np.float32)
+            self._latest_metrics = {}
+            self._spectral_frame = None
+        self._set_spectral_frame(None)
+        self._rendered_spectral_frame = None
         output_visible = mode in ("GRAVES", "PDS1")
         for line in (self.line_output, self.line_fft_output, self.line_psd_output):
             line.set_visible(output_visible)
@@ -201,21 +206,21 @@ class RealtimePlot:
             raise ValueError("Entrada y salida deben tener igual número de muestras.")
         if x.size == 0:
             return
-        self._input.extend(x.tolist())
-        if y is not None:
-            self._output.extend(y.tolist())
-        else:
-            self._output.clear()
-        self._latest_input = x.copy()
-        self._latest_output = np.empty(0, dtype=np.float32) if y is None else y.copy()
-        self._latest_metrics = dict(metrics or {})
-        self._frames_received += 1
-        if spectral_frame is not None:
-            self._set_spectral_frame(spectral_frame)
+        with self._data_lock:
+            self._input.extend(x.tolist())
+            if y is not None:
+                self._output.extend(y.tolist())
+            else:
+                self._output.clear()
+            self._latest_input = x.copy()
+            self._latest_output = np.empty(0, dtype=np.float32) if y is None else y.copy()
+            self._latest_metrics = dict(metrics or {})
+            self._frames_received += 1
+            if spectral_frame is not None:
+                self._spectral_frame = spectral_frame
 
     def _set_spectral_frame(self, frame):
         """Actualiza FFT/PSD exclusivamente con una ventana completa del analizador."""
-        self._spectral_frame = frame
         if frame is None:
             self.line_fft_input.set_data([], [])
             self.line_fft_output.set_data([], [])
@@ -257,19 +262,43 @@ class RealtimePlot:
             )
 
     @staticmethod
+    def _minmax_indices(samples, max_points):
+        """Retiene extremos por segmento para preservar picos al reducir puntos."""
+        sample_count = samples.size
+        max_points = max(4, int(max_points))
+        if sample_count <= max_points:
+            return np.arange(sample_count, dtype=np.intp)
+
+        bucket_count = min(sample_count, max(1, (max_points - 2) // 2))
+        edges = np.linspace(0, sample_count, bucket_count + 1, dtype=np.intp)
+        groups = np.repeat(np.arange(bucket_count), np.diff(edges))
+        minima = np.minimum.reduceat(samples, edges[:-1])
+        maxima = np.maximum.reduceat(samples, edges[:-1])
+
+        def first_in_each_bucket(mask):
+            candidates = np.flatnonzero(mask)
+            candidate_groups = groups[candidates]
+            first = np.r_[True, candidate_groups[1:] != candidate_groups[:-1]]
+            return candidates[first]
+
+        indices = np.concatenate((
+            (0, sample_count - 1),
+            first_in_each_bucket(samples == minima[groups]),
+            first_in_each_bucket(samples == maxima[groups]),
+        ))
+        return np.unique(indices)
+
+    @staticmethod
     def _rms(x):
         return float(np.sqrt(np.mean(np.square(x.astype(np.float64))))) if x.size else 0.0
 
-    def _draw_metrics(self):
-        x = self._latest_input
-        y = self._latest_output
+    def _draw_metrics(self, x, y, extra, frames_received):
         if x.size == 0:
             self.metric_text.set_text("Esperando datos del ESP32…")
             return
         rms_in = self._rms(x)
         peak_in = float(np.max(np.abs(x))) if x.size else 0.0
         dc_in = float(np.mean(x))
-        extra = self._latest_metrics
         latency = extra.get("latency_ms", None)
         seq = extra.get("sequence", None)
         line1 = f"ENTRADA  RMS {rms_in: .5f}   Pico {peak_in: .5f}   Media {dc_in: .5f}"
@@ -280,7 +309,7 @@ class RealtimePlot:
             line2 = f"SALIDA   RMS {rms_out: .5f}   Pico {peak_out: .5f}   Media {dc_out: .5f}"
         else:
             line2 = "SALIDA   No transmitida en modo ORIGINAL"
-        line3 = f"Modo: {extra.get('mode', self.mode)}   |   Bloques recibidos: {self._frames_received}"
+        line3 = f"Modo: {extra.get('mode', self.mode)}   |   Bloques recibidos: {frames_received}"
         if seq is not None:
             line3 += f"   |   Secuencia: {seq}"
         if latency is not None:
@@ -289,19 +318,37 @@ class RealtimePlot:
         self.metric_text.set_color(self.colors["text"])
 
     def _update(self, _frame):
-        if not self._input:
+        with self._data_lock:
+            if not self._input:
+                return (self.line_input, self.line_output, self.line_fft_input,
+                        self.line_fft_output, self.line_psd_input, self.line_psd_output,
+                        self.metric_text, self.status_text)
+            x_hist = np.asarray(self._input, dtype=np.float32)
+            y_hist = np.asarray(self._output, dtype=np.float32)
+            latest_input = self._latest_input.copy()
+            latest_output = self._latest_output.copy()
+            metrics = dict(self._latest_metrics)
+            frames_received = self._frames_received
+            spectral_frame = self._spectral_frame
+
+        if spectral_frame is not self._rendered_spectral_frame:
+            self._set_spectral_frame(spectral_frame)
+            self._rendered_spectral_frame = spectral_frame
+
+        if not x_hist.size:
             return (self.line_input, self.line_output, self.line_fft_input,
                     self.line_fft_output, self.line_psd_input, self.line_psd_output,
                     self.metric_text, self.status_text)
-        x_hist = np.asarray(self._input, dtype=np.float32)
-        y_hist = np.asarray(self._output, dtype=np.float32)
-        t = np.arange(x_hist.size, dtype=np.float64) / self.fs
-        t = t - t[-1] if x_hist.size else t
-        self.line_input.set_data(t, x_hist)
+
+        display_width = max(1, int(self.ax_time.bbox.width))
+        max_points = display_width * 2
+        input_indices = self._minmax_indices(x_hist, max_points)
+        t = (input_indices - (x_hist.size - 1)) / self.fs
+        self.line_input.set_data(t, x_hist[input_indices])
         if y_hist.size:
-            ty = np.arange(y_hist.size, dtype=np.float64) / self.fs
-            ty = ty - ty[-1]
-            self.line_output.set_data(ty, y_hist)
+            output_indices = self._minmax_indices(y_hist, max_points)
+            ty = (output_indices - (y_hist.size - 1)) / self.fs
+            self.line_output.set_data(ty, y_hist[output_indices])
         else:
             self.line_output.set_data([], [])
         self.ax_time.set_xlim(-self.history_seconds, 0)
@@ -311,13 +358,13 @@ class RealtimePlot:
 
         # El espectro se actualiza al recibir un SpectralFrame completo (1024 muestras).
         # La GUI solo dibuja; no calcula FFT/PSD ni bloquea al consumidor con ese trabajo.
-        self._draw_metrics()
+        self._draw_metrics(latest_input, latest_output, metrics, frames_received)
         self.status_text.set_text(f"EN VIVO  •  {self.fs / 1000:g} kHz  •  S24LE  •  {self.mode}")
         return (self.line_input, self.line_output, self.line_fft_input,
                 self.line_fft_output, self.line_psd_input, self.line_psd_output,
                 self.metric_text, self.status_text)
 
-    def show(self, interval_ms: int = 100):
+    def show(self, interval_ms: int = 33):
         """Abre la ventana interactiva; llamar desde el hilo principal."""
         if self._ani is None:
             self._ani = FuncAnimation(self.fig, self._update, interval=interval_ms,
